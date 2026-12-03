@@ -21,54 +21,17 @@ void VoxelGraphOperator::ParallelAssemble()
 {
     HypreParMatrix &Lambda_par = graph.GetBrokenToTrueDofMatrix();
     MPI_Comm comm = Lambda_par.GetComm();
-    int nranks;
-    MPI_Comm_size(comm, &nranks);
-
-    // Â has the row partition of the broken dofs, the rows of Λ.
-    const int nparts = HYPRE_AssumedPartitionCheck() ? 2 : nranks + 1;
-    broken_offsets.SetSize(nparts);
-    for (int i = 0; i < nparts; ++i)
-    {
-        broken_offsets[i] = Lambda_par.RowPart()[i];
-    }
-
-    // Â is block diagonal over elements, so it has no off-rank couplings.
-    A_hat_par = make_unique<HypreParMatrix>(comm, Lambda_par.GetGlobalNumRows(),
-                                            broken_offsets.GetData(), &A_hat);
-
-    A_par.reset(RAP(A_hat_par.get(), &Lambda_par));
-}
-
-SparseMatrix &VoxelGraphOperator::GetAHat()
-{
-    if (A_ref.Height() && !A_hat.Finalized()) { BuildAHat(); }
-    return A_hat;
-}
-
-void VoxelGraphOperator::BuildAHat()
-{
-    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
-    const int ne = graph.Size();
-    const int nbdofs = dofs_per_elem * ne;
-
-    A_hat = SparseMatrix(nbdofs, nbdofs);
-
-    Array<int> block_indices(dofs_per_elem);
-    for (int e = 0; e < ne; ++e)
-    {
-        for (int i = 0; i < dofs_per_elem; ++i)
-        {
-            block_indices[i] = e * dofs_per_elem + i;
-        }
-        A_hat.AddSubMatrix(block_indices, block_indices, A_ref);
-    }
-    A_hat.Finalize();
+    HypreParMatrix broken(comm, Lambda_par.GetGlobalNumRows(),
+                          Lambda_par.RowPart(), &A_hat);
+    A_par.reset(RAP(&broken, &Lambda_par));
+    A_par->CopyRowStarts();
+    A_par->CopyColStarts();
 }
 
 void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
                                    const DenseTensor &local_prolongation)
 {
-    const VoxelGraph &fine_graph = fine_operator.GetGraph();
+    const VoxelGraph &fine_graph = fine_operator.graph;
     const vector<int> &fine_to_coarse = fine_graph.GetFineToCoarseElementMap();
 
     const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
@@ -83,7 +46,7 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
     // All finest-level voxels have the same A_ref. Only the child position
     // affects their contribution to a parent.
     vector<DenseMatrix> child_blocks;
-    if (fine_operator.A_ref.Height() && !fine_operator.A_hat.Finalized())
+    if (fine_operator.A_ref.Height())
     {
         child_blocks.resize(local_prolongation.SizeK());
         for (int child = 0; child < local_prolongation.SizeK(); ++child)

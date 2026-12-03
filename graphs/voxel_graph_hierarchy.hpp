@@ -20,21 +20,19 @@ public:
                         FiniteElementSpace &reference_fes,
                         const DenseMatrix &element_matrix, Operator &fine_A);
 
-    vector<unique_ptr<VoxelGraphOperator>> &GetGraphOperators() { return graph_operators; }
-
     // Parallel operator on the given level (0 is coarsest). On the finest
     // level this is fine_A.
     Operator &GetParOperator(int level)
     {
-        if (level == (int)graph_operators.size() - 1) { return fine_A; }
+        if (level == (int)coarse_matrices.size()) { return fine_A; }
         return GetCoarseMatrix(level);
     }
 
     HypreParMatrix &GetCoarseMatrix(int level)
     {
-        MFEM_ASSERT(level >= 0 && level < (int)graph_operators.size() - 1,
+        MFEM_ASSERT(level >= 0 && level < (int)coarse_matrices.size(),
                     "Expected an assembled coarse level.");
-        return graph_operators[level]->GetParMatrix();
+        return *coarse_matrices[level];
     }
 
     // Parallel prolongation from level to level + 1 (true dofs to true dofs),
@@ -44,8 +42,6 @@ public:
         return *prolongations[level];
     }
 
-    const VoxelGraph &GetGraph(int level) const { return *graphs[level]; }
-
     // Essential true dofs (rank-local true dof indices) on the given level.
     const Array<int> &GetEssentialTrueDofs(int level) const
     {
@@ -53,17 +49,13 @@ public:
     }
 
 private:
-    vector<unique_ptr<VoxelGraph>> graphs;
     // Essential true dofs (rank-local true dof indices) on each level
     vector<Array<int>> ess_true_dofs;
     // Prolongations from level i to level i + 1 (true dof numbering)
     vector<unique_ptr<HypreParMatrix>> prolongations;
-    vector<unique_ptr<VoxelGraphOperator>> graph_operators;
+    vector<unique_ptr<HypreParMatrix>> coarse_matrices;
     // Constrained finest-level operator, owned by the caller.
     Operator &fine_A;
-
-    // Owner rank of each coarse grid cell on every coarse level
-    const CellOwnership &ownership;
 
     FiniteElementSpace &reference_fes;
     DenseTensor local_prolongation;

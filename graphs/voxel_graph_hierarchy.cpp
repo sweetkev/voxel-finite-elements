@@ -16,45 +16,34 @@ void EliminateProlongationEssentialDofs(HypreParMatrix &P,
 VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                     Array<int> &fine_ess_dofs,
                     int nlevels,
-                    const CellOwnership &ownership_,
+                    const CellOwnership &ownership,
                     FiniteElementSpace &reference_fes_,
                     const DenseMatrix &element_matrix, Operator &fine_A_)
-                    : fine_A(fine_A_), ownership(ownership_),
+                    : fine_A(fine_A_),
                       reference_fes(reference_fes_)
 {
     CreateLocalProlongation(reference_fes.GetMesh()->Dimension());
 
-    graphs.resize(nlevels);
     ess_true_dofs.resize(nlevels);
     prolongations.resize(nlevels - 1);
-    graph_operators.resize(nlevels);
+    coarse_matrices.resize(nlevels - 1);
+    ess_true_dofs.back() = fine_ess_dofs;
+    auto fine_operator = make_unique<VoxelGraphOperator>(
+        reference_fes, *fine_graph, element_matrix);
 
-    graphs[nlevels - 1] = std::move(fine_graph);
-    ess_true_dofs[nlevels - 1] = fine_ess_dofs;
-    graph_operators[nlevels - 1] = make_unique<VoxelGraphOperator>(
-        reference_fes, *graphs[nlevels - 1], element_matrix);
-
-    // Coarsen the graph level by level. The coarsening of each coarse grid
-    // cell happens on its owner.
     for (int i = nlevels - 2; i >= 0; --i)
     {
-        graphs[i] = make_unique<VoxelGraph>(graphs[i + 1]->CoarsenGraph(ownership, i));
-    }
-
-    // Build the prolongations and coarse operators.
-    for (int i = nlevels - 2; i >= 0; --i)
-    {
-        prolongations[i] = CreateProlongation(*graphs[i], *graphs[i + 1],
-                                              ess_true_dofs[i],
-                                              ess_true_dofs[i + 1]);
+        auto coarse_graph = make_unique<VoxelGraph>(fine_graph->CoarsenGraph(ownership, i));
+        prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph,
+                                              ess_true_dofs[i], ess_true_dofs[i + 1]);
         EliminateProlongationEssentialDofs(*prolongations[i], ess_true_dofs[i],
                                            ess_true_dofs[i + 1]);
-
-        graph_operators[i] = make_unique<VoxelGraphOperator>(
-            reference_fes, *graphs[i], *graph_operators[i + 1],
-            local_prolongation);
-        graph_operators[i]->GetParMatrix().EliminateBC(ess_true_dofs[i],
-                                                       Operator::DIAG_ONE);
+        auto coarse_operator = make_unique<VoxelGraphOperator>(
+            reference_fes, *coarse_graph, *fine_operator, local_prolongation);
+        coarse_matrices[i] = coarse_operator->TakeParMatrix();
+        coarse_matrices[i]->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE);
+        fine_operator = std::move(coarse_operator);
+        fine_graph = std::move(coarse_graph);
     }
 }
 

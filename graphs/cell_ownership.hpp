@@ -66,8 +66,7 @@ int ChildIndex(const CellIndex &cell);
 //      fine cells to a directory rank selected by hashing the level and cell.
 //   2. The directory rank determines the owner of each coarse cell, which is
 //      the smallest-indexed rank with fine elements on that cell.
-//   3. The directory replies to every contributor with the owner, and to the
-//      owner additionally with the full list of contributors.
+//   3. The directory replies to every contributor with the owner.
 class CellOwnership
 {
 public:
@@ -90,17 +89,9 @@ public:
         return owner[level];
     }
 
-    // Cells on coarse `level` owned by this rank, mapped to the sorted list of
-    // ranks holding fine elements inside them (including this rank).
-    const unordered_map<CellIndex, vector<int>> &GetOwnedCells(int level) const
-    {
-        return contributors[level];
-    }
-
 private:
     MPI_Comm comm;
     int nlevels;
     // Indexed by coarse level 0, ..., nlevels - 2
     vector<unordered_map<CellIndex, int>> owner;
-    vector<unordered_map<CellIndex, vector<int>>> contributors;
 };

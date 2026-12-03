@@ -33,12 +33,10 @@ int ChildIndex(const CellIndex &cell)
 
 CellOwnership::CellOwnership(MPI_Comm comm_, const vector<CellIndex> &fine_cells,
                              int nlevels_)
-    : comm(comm_), nlevels(nlevels_), owner(max(nlevels_ - 1, 0)),
-      contributors(max(nlevels_ - 1, 0))
+    : comm(comm_), nlevels(nlevels_), owner(max(nlevels_ - 1, 0))
 {
-    int nranks, rank;
+    int nranks;
     MPI_Comm_size(comm, &nranks);
-    MPI_Comm_rank(comm, &rank);
 
     const int fine_level = nlevels - 1;
     // One coarse level per coarsening: 0, ..., fine_level - 1
@@ -76,68 +74,34 @@ CellOwnership::CellOwnership(MPI_Comm comm_, const vector<CellIndex> &fine_cells
     }
     vector<int> request_counts;
     const vector<int> recv_requests = Exchange(comm, requests, request_counts);
-    requests.clear();
 
-    // 2. Directory assigns owner to each coarse cell. All contributing ranks
-    //    are collected in `directory[level][cell]`. The first is the
-    //    owner because contributing ranks are in ascending order.
-    vector<unordered_map<CellIndex, vector<int>>> directory(ncoarsenings);
-    {
-        int pos = 0;
-        for (int src = 0; src < nranks; ++src)
-        {
-            const int end = pos + request_counts[src];
-            for (; pos < end; pos += 4)
-            {
-                const int level = recv_requests[pos];
-                const CellIndex cell(recv_requests[pos + 1], recv_requests[pos + 2],
-                                  recv_requests[pos + 3]);
-                directory[level][cell].push_back(src);
-            }
-        }
-    }
-
-    // 3. Reply to each contributor with the owner; the owner also receives the
-    // contributor list.
-    // Sends [level, i, j, k, owner, n, contributor_1, ..., contributor_n]
-    // with n = 0 for non-owners.
+    // Requests are grouped by source rank. The first contributor owns the cell.
+    vector<unordered_map<CellIndex, int>> directory(ncoarsenings);
     vector<vector<int>> replies(nranks);
-    for (int level = 0; level < ncoarsenings; ++level)
+    int pos = 0;
+    for (int src = 0; src < nranks; ++src)
     {
-        for (const auto &[cell, ranks] : directory[level])
+        const int end = pos + request_counts[src];
+        for (; pos < end; pos += 4)
         {
-            const int cell_owner = ranks.front();
-            for (int r : ranks)
-            {
-                vector<int> &buf = replies[r];
-                const int n = (r == cell_owner) ? (int)ranks.size() : 0;
-                buf.insert(buf.end(), {level, cell[0], cell[1], cell[2], cell_owner, n});
-                if (n > 0) { buf.insert(buf.end(), ranks.begin(), ranks.end()); }
-            }
+            const int level = recv_requests[pos];
+            const CellIndex cell(recv_requests[pos + 1], recv_requests[pos + 2],
+                                 recv_requests[pos + 3]);
+            auto entry = directory[level].emplace(cell, src);
+            replies[src].push_back(entry.first->second);
         }
     }
     directory.clear();
 
     vector<int> reply_counts;
-    const vector<int> recv_replies = Exchange(comm, replies, reply_counts);
-    replies.clear();
-
-    for (size_t pos = 0; pos < recv_replies.size(); )
+    const vector<int> owners = Exchange(comm, replies, reply_counts);
+    pos = 0;
+    for (const auto &request : requests)
     {
-        const int level = recv_replies[pos];
-        const CellIndex cell(recv_replies[pos + 1], recv_replies[pos + 2],
-                          recv_replies[pos + 3]);
-        const int cell_owner = recv_replies[pos + 4];
-        const int n = recv_replies[pos + 5];
-        pos += 6;
-
-        owner[level][cell] = cell_owner;
-        if (n > 0)
+        for (size_t j = 0; j < request.size(); j += 4)
         {
-            MFEM_VERIFY(cell_owner == rank, "contributor list sent to non-owner");
-            contributors[level][cell].assign(recv_replies.begin() + pos,
-                                          recv_replies.begin() + pos + n);
-            pos += n;
+            const CellIndex cell(request[j + 1], request[j + 2], request[j + 3]);
+            owner[request[j]].emplace(cell, owners[pos++]);
         }
     }
 }

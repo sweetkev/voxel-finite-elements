@@ -18,16 +18,7 @@ public:
                        const DenseTensor &local_prolongation);
 
     // Parallel matrix A_par = Λᵀ Â Λ in the graph's true dof numbering.
-    HypreParMatrix &GetParMatrix() { return *A_par; }
-
-    // Broken dofs to true dofs.
-    HypreParMatrix &GetParLambda() { return graph.GetBrokenToTrueDofMatrix(); }
-
-    // Block diagonal matrix of the local elements. On the finest level,
-    // materialize the copies of A_ref only if this matrix is requested.
-    SparseMatrix &GetAHat();
-
-    VoxelGraph &GetGraph() { return graph; }
+    unique_ptr<HypreParMatrix> TakeParMatrix() { return std::move(A_par); }
 
 private:
     DenseMatrix A_ref;
@@ -35,15 +26,9 @@ private:
 
     SparseMatrix A_hat;
 
-    Array<HYPRE_BigInt> broken_offsets;
-    unique_ptr<HypreParMatrix> A_hat_par;
     unique_ptr<HypreParMatrix> A_par;
 
     VoxelGraph &graph;
-
-    // Builds hat{A}, the block diagonal matrix with a copy of A_ref for each
-    // local element.
-    void BuildAHat();
 
     // Builds hat{A} on a coarse level. The element matrix of coarse element E
     // is

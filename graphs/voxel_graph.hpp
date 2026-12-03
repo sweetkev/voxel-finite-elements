@@ -85,13 +85,6 @@ public:
         return fine_to_coarse_element_map;
     }
 
-    // Global numbers of the fine elements contained in each coarse element
-    // owned by this rank (local coarse numbering).
-    const vector<set<int>> &GetCoarseToFineElementsMap() const
-    {
-        return coarse_to_fine_elements_map;
-    }
-
     const CellIndex &GetElementCell(int e) const { return element_to_cell[e]; }
 
     int Size() const { return graph.Size(); }
@@ -108,17 +101,12 @@ private:
     // off_rank_neighbors holds the global numbers of neighbors on other ranks.
     Table graph;
     Table off_rank_neighbors;
-    vector<CellIndex> grid_cells; // Occupied grid cells
-
-    // Maps between grid cells and elements
-    unordered_map<CellIndex, vector<int>> cell_to_elements;
     vector<CellIndex> element_to_cell;
 
     // Fine-to-coarse element map. This is the "labeling" of each fine element
     // that determines which coarse element it belongs to (global coarse
     // numbering).
     vector<int> fine_to_coarse_element_map;
-    vector<set<int>> coarse_to_fine_elements_map;
 
     // Reference FES needed to determine DoF identification
     const FiniteElementSpace &reference_fes;
@@ -145,8 +133,6 @@ private:
 
     VoxelGraph(MPI_Comm comm, vector<int> element_offsets, Table graph,
                Table off_rank_neighbors,
-               vector<CellIndex> grid_cells,
-               unordered_map<CellIndex, vector<int>> cell_to_elements,
                vector<CellIndex> element_to_cell, 
                const FiniteElementSpace &reference_fes);
 

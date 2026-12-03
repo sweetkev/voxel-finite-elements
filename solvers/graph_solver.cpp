@@ -137,8 +137,8 @@ int main(int argc, char *argv[])
     for (int level = 0; level < nlevels; level++)
     {
         operators[level] = &graph_hierarchy.GetParOperator(level);
-        const auto &graph = graph_hierarchy.GetGraph(level);
-        const HYPRE_BigInt ndofs = graph.GetDofTrueDofMatrix().GetGlobalNumCols();
+        const HYPRE_BigInt ndofs = level == nlevels - 1 ? pfes.GlobalTrueVSize()
+            : graph_hierarchy.GetCoarseMatrix(level).GetGlobalNumRows();
         if (Mpi::Root()) { std::cout << "Level " << level << ": " << ndofs << " DOFs\n"; }
 
         if (level == nlevels - 1)
