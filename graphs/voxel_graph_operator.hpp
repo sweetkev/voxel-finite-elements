@@ -3,6 +3,8 @@
 #include "mfem.hpp"
 #include "voxel_graph.hpp"
 
+enum class CoarseOperator { Galerkin, Rediscretized };
+
 class VoxelGraphOperator
 {
 public:
@@ -15,7 +17,8 @@ public:
     // the prolongation from a coarse element to its child with ChildIndex k.
     VoxelGraphOperator(FiniteElementSpace &reference_fes_, VoxelGraph &graph_,
                        VoxelGraphOperator &fine_operator,
-                       const DenseTensor &local_prolongation);
+                       const DenseTensor &local_prolongation,
+                       CoarseOperator method = CoarseOperator::Galerkin);
 
     // Parallel matrix A_par = Λᵀ Â Λ in the graph's true dof numbering.
     unique_ptr<HypreParMatrix> TakeParMatrix() { return std::move(A_par); }
@@ -30,14 +33,18 @@ private:
 
     VoxelGraph &graph;
 
-    // Builds hat{A} on a coarse level. The element matrix of coarse element E
-    // is
+    // The Galerkin element matrix of coarse element E is
     //     A_E = sum_{f} P_fᵀ A_f P_f,
     // where A_f is the element matrix of fine element f and P_f the local
     // prolongation for f's position in E. Each rank sums its terms for E
-    // before sending a single block to E's owner.
+    // before sending a single block to E's owner. Rediscretization instead
+    // integrates over the full voxel using all reference child positions.
     void BuildAHat(VoxelGraphOperator &fine_operator,
-                   const DenseTensor &local_prolongation);
+                   const DenseTensor &local_prolongation, CoarseOperator method);
+
+    // Consecutive dense blocks form the diagonal of A_hat. A stride of zero
+    // uses the same element matrix on every local voxel.
+    void SetElementBlocks(real_t *blocks, size_t stride);
 
     // Assembles A_par = Λᵀ Â Λ, with Λ the graph's broken to true dof matrix.
     void ParallelAssemble();

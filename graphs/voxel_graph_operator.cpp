@@ -10,11 +10,14 @@ VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
 VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
                                        VoxelGraph &graph_,
                                        VoxelGraphOperator &fine_operator,
-                                       const DenseTensor &local_prolongation)
+                                       const DenseTensor &local_prolongation,
+                                       CoarseOperator method)
                                        : reference_fes(reference_fes_), graph(graph_)
 {
-    BuildAHat(fine_operator, local_prolongation);
+    BuildAHat(fine_operator, local_prolongation, method);
     ParallelAssemble();
+    // A_ref alone supplies the next level's rediscretized element matrix.
+    if (method == CoarseOperator::Rediscretized) { A_hat.Clear(); }
 }
 
 void VoxelGraphOperator::ParallelAssemble()
@@ -29,22 +32,12 @@ void VoxelGraphOperator::ParallelAssemble()
 }
 
 void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
-                                   const DenseTensor &local_prolongation)
+                                   const DenseTensor &local_prolongation, CoarseOperator method)
 {
-    const VoxelGraph &fine_graph = fine_operator.graph;
-    const vector<int> &fine_to_coarse = fine_graph.GetFineToCoarseElementMap();
-
     const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
-    const int block_size = dofs_per_elem * dofs_per_elem;
-    const int ne = graph.Size();
-    const int nbdofs = dofs_per_elem * ne;
 
-    MPI_Comm comm = graph.GetComm();
-    int nranks;
-    MPI_Comm_size(comm, &nranks);
-
-    // All finest-level voxels have the same A_ref. Only the child position
-    // affects their contribution to a parent.
+    // For a uniform element matrix only the child position affects its
+    // contribution to a parent.
     vector<DenseMatrix> child_blocks;
     if (fine_operator.A_ref.Height())
     {
@@ -55,8 +48,28 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
         }
     }
 
+    if (method == CoarseOperator::Rediscretized)
+    {
+        // For the constant-coefficient form, integrating the coarse basis on
+        // the whole voxel equals summing its integrals over all reference
+        // children, including positions that were empty on the fine mesh.
+        MFEM_VERIFY(!child_blocks.empty(), "Rediscretization requires a uniform element matrix.");
+        A_ref.SetSize(dofs_per_elem);
+        A_ref = 0.0;
+        for (const auto &block : child_blocks) { A_ref += block; }
+        SetElementBlocks(A_ref.Data(), 0);
+        return;
+    }
+
     // Owned parents accumulate locally. For a remote parent, accumulate
     // directly in its destination's send buffer, in the order of send_elements.
+    const VoxelGraph &fine_graph = fine_operator.graph;
+    const auto &fine_to_coarse = fine_graph.GetFineToCoarseElementMap();
+    const int ne = graph.Size();
+    const int block_size = dofs_per_elem * dofs_per_elem;
+    MPI_Comm comm = graph.GetComm();
+    int nranks;
+    MPI_Comm_size(comm, &nranks);
     const int first_element = graph.GlobalElementNumber(0);
     vector<real_t> owned_blocks(static_cast<size_t>(ne) * block_size, 0.0);
     vector<vector<int>> send_elements(nranks);
@@ -116,7 +129,14 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
         }
     }
 
-    // Insert each completed parent block once.
+    SetElementBlocks(owned_blocks.data(), block_size);
+}
+
+void VoxelGraphOperator::SetElementBlocks(real_t *blocks, size_t stride)
+{
+    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
+    const int ne = graph.Size();
+    const int nbdofs = ne * dofs_per_elem;
     A_hat = SparseMatrix(nbdofs, nbdofs);
     Array<int> coarse_dofs(dofs_per_elem);
     for (int e = 0; e < ne; ++e)
@@ -125,8 +145,7 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
         {
             coarse_dofs[i] = e * dofs_per_elem + i;
         }
-        const DenseMatrix C(owned_blocks.data() + static_cast<size_t>(e) * block_size,
-                            dofs_per_elem, dofs_per_elem);
+        const DenseMatrix C(blocks + e * stride, dofs_per_elem, dofs_per_elem);
         A_hat.AddSubMatrix(coarse_dofs, coarse_dofs, C);
     }
     A_hat.Finalize();

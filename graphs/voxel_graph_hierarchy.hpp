@@ -12,14 +12,14 @@ class VoxelGraphHierarchy
 {
 public:
     // The finest level uses the shared voxel element matrix,
-    // and each coarser level operator from the element matrices of the next
-    // finer level. ownership gives the rank that coarsens each coarse grid
-    // cell.
+    // and coarser levels use either Galerkin or full-voxel element matrices.
+    // ownership gives the rank that coarsens each coarse grid cell.
     VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph, Array<int> &fine_ess_dofs, int nlevels,
                         const CellOwnership &ownership,
                         FiniteElementSpace &reference_fes,
                         const DenseMatrix &element_matrix, Operator &fine_A,
-                        bool timings = false, Coarsening coarsening = Coarsening::Graph);
+                        bool timings = false, Coarsening coarsening = Coarsening::Graph,
+                        CoarseOperator operator_method = CoarseOperator::Galerkin);
 
     // Parallel operator on the given level (0 is coarsest). On the finest
     // level this is fine_A.

@@ -28,6 +28,7 @@ int main(int argc, char *argv[])
     int nlevels = -1;
     int order = 1;
     string coarsening = "graph";
+    string coarse_operator = "galerkin";
     bool dirichlet = true;
     bool timings = false;
     string mesh_file = "";
@@ -38,6 +39,8 @@ int main(int argc, char *argv[])
     args.AddOption(&mesh_file, "-m", "--mesh", "mesh file to use instead of image");
     args.AddOption(&prefix, "-pm", "--partitioned-mesh", "Prefix of rank-numbered MFEM mesh files.");
     args.AddOption(&coarsening, "-c", "--coarsening", "Coarsening method: graph or naive.");
+    args.AddOption(&coarse_operator, "-co", "--coarse-operator",
+                   "Coarse operator: galerkin or rediscretized.");
     args.AddOption(&nlevels, "-nl", "--nlevels", "number of multigrid levels");
     args.AddOption(&order, "-o", "--order", "polynomial order");
     args.AddOption(&dirichlet, "-d", "--dirichlet", "-n", "--neumann",
@@ -47,6 +50,10 @@ int main(int argc, char *argv[])
     args.ParseCheck();
     MFEM_VERIFY(coarsening == "graph" || coarsening == "naive",
                 "--coarsening expects graph or naive.");
+    MFEM_VERIFY(coarse_operator == "galerkin" || coarse_operator == "rediscretized",
+                "--coarse-operator expects galerkin or rediscretized.");
+    const auto operator_method = coarse_operator == "rediscretized"
+        ? CoarseOperator::Rediscretized : CoarseOperator::Galerkin;
     const auto method = coarsening == "naive" ? Coarsening::Naive : Coarsening::Graph;
 
     ParMesh pmesh = [&]()
@@ -126,7 +133,7 @@ int main(int argc, char *argv[])
 
         return VoxelGraphHierarchy(
             make_unique<VoxelGraph>(pfes, std::move(element_to_cell), reference_fes), ess_dofs,
-            nlevels, ownership, reference_fes, voxel_op.GetElementMatrix(), *A, timings, method);
+            nlevels, ownership, reference_fes, voxel_op.GetElementMatrix(), *A, timings, method, operator_method);
     }();
 
     Array<Operator*> operators(nlevels);

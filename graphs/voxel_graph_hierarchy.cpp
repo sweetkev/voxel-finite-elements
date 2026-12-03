@@ -123,7 +123,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                     const CellOwnership &ownership,
                     FiniteElementSpace &reference_fes_,
                     const DenseMatrix &element_matrix, Operator &fine_A_, bool timings,
-                    Coarsening coarsening)
+                    Coarsening coarsening, CoarseOperator operator_method)
                     : fine_A(fine_A_),
                       reference_fes(reference_fes_)
 {
@@ -149,7 +149,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                                            ess_true_dofs[i + 1]);
         const double transfer_end = timings ? MPI_Wtime() : 0.0;
         auto coarse_operator = make_unique<VoxelGraphOperator>(
-            reference_fes, *coarse_graph, *fine_operator, local_prolongation);
+            reference_fes, *coarse_graph, *fine_operator, local_prolongation, operator_method);
         coarse_matrices[i] = coarse_operator->TakeParMatrix();
         coarse_matrices[i]->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE);
         fine_operator = std::move(coarse_operator);
