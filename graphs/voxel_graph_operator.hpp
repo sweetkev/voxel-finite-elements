@@ -23,8 +23,9 @@ public:
     // Broken dofs to true dofs.
     HypreParMatrix &GetParLambda() { return graph.GetBrokenToTrueDofMatrix(); }
 
-    // Block diagonal matrix of the element matrices of the local elements.
-    SparseMatrix &GetAHat() { return A_hat; }
+    // Block diagonal matrix of the local elements. On the finest level,
+    // materialize the copies of A_ref only if this matrix is requested.
+    SparseMatrix &GetAHat();
 
     VoxelGraph &GetGraph() { return graph; }
 
@@ -54,8 +55,8 @@ private:
     // is
     //     A_E = sum_{f} P_fᵀ A_f P_f,
     // where A_f is the element matrix of fine element f and P_f the local
-    // prolongation for f's position in E. Each term is computed
-    // on the rank holding f and sent to the rank holding E.
+    // prolongation for f's position in E. Each rank sums its terms for E
+    // before sending a single block to E's owner.
     void BuildAHat(VoxelGraphOperator &fine_operator,
                    const DenseTensor &local_prolongation);
 
