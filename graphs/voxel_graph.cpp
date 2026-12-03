@@ -492,10 +492,107 @@ void VoxelGraph::CreateBrokenToLocalDofMap()
     }
 }
 
+void VoxelGraph::PropagateSharedLabels(vector<int> &label) const
+{
+    const int nranks = element_offsets.size() - 1;
+    if (GlobalNE() == 0 || ElementRank(0) == ElementRank(GlobalNE() - 1)) { return; }
+    const int ndof = reference_fes.GetFE(0)->GetDof();
+
+    // Exchange the element geometry and local dof numbers once. The graph
+    // is symmetric, so both ends discover the same shared pairs.
+    vector<vector<int>> geometry(nranks);
+    for (int e = 0; e < Size(); ++e)
+    {
+        const auto &cell = element_to_cell[e];
+        for (int k = 0; k < off_rank_neighbors.RowSize(e); ++k)
+        {
+            const int neighbor = off_rank_neighbors.GetRow(e)[k];
+            auto &msg = geometry[ElementRank(neighbor)];
+            msg.insert(msg.end(), {neighbor, cell[0], cell[1], cell[2]});
+            const auto first = broken_to_local_dof.begin() + e * ndof;
+            msg.insert(msg.end(), first, first + ndof);
+        }
+    }
+    vector<int> peers;
+    vector<vector<int>> messages;
+    for (int r = 0; r < nranks; ++r)
+    {
+        if (geometry[r].empty()) { continue; }
+        peers.push_back(r);
+        messages.push_back(std::move(geometry[r]));
+    }
+    MPI_Comm neighbors;
+    const int degree = peers.size();
+    MPI_Dist_graph_create_adjacent(comm, degree, peers.data(), MPI_UNWEIGHTED,
+        degree, peers.data(), MPI_UNWEIGHTED, MPI_INFO_NULL, 0, &neighbors);
+    vector<int> counts;
+    const auto records = Exchange(neighbors, messages, counts, /*neighborhood=*/true);
+    messages.clear();
+
+    vector<int> send_dofs, send_counts, send_starts, recv_counts, recv_starts;
+    vector<pair<int, int>> targets; // received label slot -> matching local dof
+    int recv_size = 0, pos = 0;
+    for (int count : counts)
+    {
+        vector<pair<int, int>> pairs; // (remote dof, local dof)
+        const int end = pos + count;
+        for (; pos < end; pos += 4 + ndof)
+        {
+            const int e = records[pos] - element_offsets[rank];
+            const CellIndex cell(records[pos + 1], records[pos + 2], records[pos + 3]);
+            for (int i = 0; i < ndof; ++i)
+            {
+                const int j = GetNeighborDof(element_to_cell[e], i, cell);
+                if (j >= 0)
+                {
+                    pairs.emplace_back(records[pos + 4 + j], broken_to_local_dof[e * ndof + i]);
+                }
+            }
+        }
+        sort(pairs.begin(), pairs.end());
+        pairs.erase(unique(pairs.begin(), pairs.end()), pairs.end());
+        send_starts.push_back(send_dofs.size());
+        recv_starts.push_back(recv_size);
+        int previous = -1;
+        for (const auto &[remote, local] : pairs)
+        {
+            if (previous != remote) { ++recv_size; previous = remote; }
+            targets.emplace_back(recv_size - 1, local);
+            send_dofs.push_back(local);
+        }
+        // Each peer expects our distinct local dofs in ascending order.
+        auto first = send_dofs.begin() + send_starts.back();
+        sort(first, send_dofs.end());
+        send_dofs.erase(unique(first, send_dofs.end()), send_dofs.end());
+        send_counts.push_back(send_dofs.size() - send_starts.back());
+        recv_counts.push_back(recv_size - recv_starts.back());
+    }
+
+    vector<int> send(send_dofs.size()), recv(recv_size);
+    int changed;
+    do
+    {
+        for (size_t i = 0; i < send.size(); ++i) { send[i] = label[send_dofs[i]]; }
+        MPI_Neighbor_alltoallv(send.data(), send_counts.data(), send_starts.data(), MPI_INT,
+                               recv.data(), recv_counts.data(), recv_starts.data(), MPI_INT,
+                               neighbors);
+        changed = 0;
+        for (const auto &[slot, local] : targets)
+        {
+            if (recv[slot] < label[local])
+            {
+                label[local] = recv[slot];
+                changed = 1;
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_LOR, comm);
+    } while (changed);
+    MPI_Comm_free(&neighbors);
+}
+
 void VoxelGraph::NumberTrueDofs()
 {
     const int nranks = element_offsets.size() - 1;
-    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
     const int ndofs = num_local_dofs;
 
     // 1. Label each local dof with its global number.
@@ -506,57 +603,7 @@ void VoxelGraph::NumberTrueDofs()
         label[dof] = dof_offsets[rank] + dof;
     }
 
-    // 2. Lower each label to the smallest label of the matching dofs on
-    //    off-rank neighbors until no label changes anywhere.
-    // Sends [neighbor global element, i, j, k, labels of the
-    //        element's dofs]
-    const int message_size = 4 + dofs_per_elem;
-    bool changed = true;
-    while (changed)
-    {
-        vector<vector<int>> send(nranks);
-        Array<int> neighbors;
-        for (int e = 0; e < Size(); ++e)
-        {
-            const CellIndex &cell = element_to_cell[e];
-            off_rank_neighbors.GetRow(e, neighbors);
-            for (int neighbor : neighbors)
-            {
-                vector<int> &buf = send[ElementRank(neighbor)];
-                buf.insert(buf.end(), {neighbor, cell[0], cell[1], cell[2]});
-                for (int i = 0; i < dofs_per_elem; ++i)
-                {
-                    buf.push_back(label[broken_to_local_dof[e * dofs_per_elem + i]]);
-                }
-            }
-        }
-        vector<int> recv_counts;
-        const vector<int> recv = Exchange(comm, send, recv_counts);
-
-        int local_changed = 0;
-        for (size_t pos = 0; pos < recv.size(); pos += message_size)
-        {
-            const int e = recv[pos] - element_offsets[rank];
-            const CellIndex neighbor_cell(recv[pos + 1], recv[pos + 2],
-                                          recv[pos + 3]);
-            const int *neighbor_labels = &recv[pos + 4];
-            for (int e_dof = 0; e_dof < dofs_per_elem; ++e_dof)
-            {
-                const int neighbor_dof =
-                    GetNeighborDof(element_to_cell[e], e_dof, neighbor_cell);
-                if (neighbor_dof == -1) { continue; }
-                int &l = label[broken_to_local_dof[e * dofs_per_elem + e_dof]];
-                if (neighbor_labels[neighbor_dof] < l)
-                {
-                    l = neighbor_labels[neighbor_dof];
-                    local_changed = 1;
-                }
-            }
-        }
-        int global_changed = 0;
-        MPI_Allreduce(&local_changed, &global_changed, 1, MPI_INT, MPI_LOR, comm);
-        changed = global_changed;
-    }
+    PropagateSharedLabels(label);
 
     // 3. A local dof still labeled with its own global number holds the
     //    smallest label among the copies of its true dof, so this rank owns

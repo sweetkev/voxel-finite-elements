@@ -10,10 +10,11 @@ using namespace std;
 
 // All-to-all exchange: send[r] goes to rank r. Returns the
 // concatenation of all received buffers ordered by source rank, with the number
-// of values received from each rank in recv_counts.
+// of values received from each rank in recv_counts. On a graph communicator,
+// neighborhood exchanges index buffers in the communicator's neighbor order.
 template <typename T>
 vector<T> Exchange(MPI_Comm comm, const vector<vector<T>> &send,
-                   vector<int> &recv_counts)
+                   vector<int> &recv_counts, bool neighborhood = false)
 {
     const MPI_Datatype type = MPITypeMap<T>::mpi_type;
     const int nranks = send.size();
@@ -25,8 +26,15 @@ vector<T> Exchange(MPI_Comm comm, const vector<vector<T>> &send,
     }
 
     recv_counts.assign(nranks, 0);
-    MPI_Alltoall(send_counts.data(), 1, MPI_INT,
-                 recv_counts.data(), 1, MPI_INT, comm);
+    if (neighborhood)
+    {
+        MPI_Neighbor_alltoall(send_counts.data(), 1, MPI_INT,
+                              recv_counts.data(), 1, MPI_INT, comm);
+    }
+    else
+    {
+        MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, comm);
+    }
 
     vector<int> recv_displs(nranks + 1, 0);
     for (int r = 0; r < nranks; ++r)
@@ -41,9 +49,16 @@ vector<T> Exchange(MPI_Comm comm, const vector<vector<T>> &send,
     }
 
     vector<T> recv_buf(recv_displs[nranks]);
-    MPI_Alltoallv(send_buf.data(), send_counts.data(), send_displs.data(), type,
-                  recv_buf.data(), recv_counts.data(), recv_displs.data(), type,
-                  comm);
+    if (neighborhood)
+    {
+        MPI_Neighbor_alltoallv(send_buf.data(), send_counts.data(), send_displs.data(), type,
+                               recv_buf.data(), recv_counts.data(), recv_displs.data(), type, comm);
+    }
+    else
+    {
+        MPI_Alltoallv(send_buf.data(), send_counts.data(), send_displs.data(), type,
+                      recv_buf.data(), recv_counts.data(), recv_displs.data(), type, comm);
+    }
     return recv_buf;
 }
 

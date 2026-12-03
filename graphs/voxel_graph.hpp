@@ -140,6 +140,9 @@ private:
     // builds broken_to_local_dof and sets num_local_dofs.
     void CreateBrokenToLocalDofMap();
 
+    // Propagate minimum labels across shared dofs until every rank agrees.
+    void PropagateSharedLabels(vector<int> &label) const;
+
     // Numbers true dofs on a coarse level by identifying local dofs
     // with the matching dofs of neighboring elements on other ranks.
     //   1. Each local dof is labeled with a global number given by its local 

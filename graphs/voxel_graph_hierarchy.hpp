@@ -18,7 +18,8 @@ public:
     VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph, Array<int> &fine_ess_dofs, int nlevels,
                         const CellOwnership &ownership,
                         FiniteElementSpace &reference_fes,
-                        const DenseMatrix &element_matrix, Operator &fine_A);
+                        const DenseMatrix &element_matrix, Operator &fine_A,
+                        bool timings = false);
 
     // Parallel operator on the given level (0 is coarsest). On the finest
     // level this is fine_A.
@@ -34,6 +35,9 @@ public:
                     "Expected an assembled coarse level.");
         return *coarse_matrices[level];
     }
+
+    // BoomerAMG on level zero, symmetric l1GS on intermediate levels.
+    unique_ptr<Solver> CreateCoarseSmoother(int level);
 
     // Parallel prolongation from level to level + 1 (true dofs to true dofs),
     // with the essential true dofs of both levels eliminated.

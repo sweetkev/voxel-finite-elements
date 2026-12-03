@@ -3,6 +3,110 @@
 #include "voxel_graph.hpp"
 #include "voxel_graph_operator.hpp"
 
+namespace
+{
+// Keep the multigrid vectors in the original partition. Omitting zero-length
+// partitions preserves every global column number and every local row index.
+class CoarseSmoother : public Solver
+{
+    const bool coarsest;
+    MPI_Comm active = MPI_COMM_NULL;
+    unique_ptr<HypreParMatrix> active_matrix;
+    unique_ptr<Solver> smoother;
+
+    void Clear()
+    {
+        smoother.reset();
+        active_matrix.reset();
+        if (active != MPI_COMM_NULL) { MPI_Comm_free(&active); }
+    }
+
+public:
+    CoarseSmoother(HypreParMatrix &A, bool coarsest_) : coarsest(coarsest_)
+    {
+        SetOperator(A);
+    }
+    ~CoarseSmoother() override { Clear(); }
+
+    void SetOperator(const Operator &op) override
+    {
+        Clear();
+        const auto &A = dynamic_cast<const HypreParMatrix &>(op);
+        height = A.Height();
+        width = A.Width();
+        MPI_Comm comm = A.GetComm();
+        int any_empty = height == 0;
+        MPI_Allreduce(MPI_IN_PLACE, &any_empty, 1, MPI_INT, MPI_LOR, comm);
+        if (any_empty)
+        {
+            int rank, nranks;
+            MPI_Comm_rank(comm, &rank);
+            MPI_Comm_size(comm, &nranks);
+            MPI_Comm_split(comm, height ? 0 : MPI_UNDEFINED, rank, &active);
+            if (!height) { return; }
+
+            auto *part = A.GetRowStarts();
+            Array<HYPRE_BigInt> compact;
+            if (!HYPRE_AssumedPartitionCheck())
+            {
+                compact.Append(part[0]);
+                for (int r = 0; r < nranks; ++r)
+                {
+                    if (part[r + 1] > part[r]) { compact.Append(part[r + 1]); }
+                }
+                part = compact.GetData();
+            }
+            SparseMatrix diag, offd;
+            HYPRE_BigInt *columns;
+            A.GetDiag(diag);
+            A.GetOffd(offd, columns);
+            const auto n = A.GetGlobalNumRows();
+            active_matrix = make_unique<HypreParMatrix>(active, n, n, part, part,
+                                                        &diag, &offd, columns);
+            active_matrix->CopyRowStarts();
+            active_matrix->CopyColStarts();
+        }
+
+        auto &matrix = active_matrix ? *active_matrix : A;
+        if (coarsest)
+        {
+            auto amg = make_unique<HypreBoomerAMG>(matrix);
+            amg->SetPrintLevel(0);
+            smoother = std::move(amg);
+        }
+        else
+        {
+            auto gs = make_unique<HypreSmoother>(matrix, HypreSmoother::l1GS);
+            gs->SetOperatorSymmetry(true);
+            smoother = std::move(gs);
+        }
+    }
+
+    void Mult(const Vector &x, Vector &y) const override
+    {
+        if (smoother)
+        {
+            smoother->iterative_mode = iterative_mode;
+            smoother->Mult(x, y);
+        }
+    }
+
+    void MultTranspose(const Vector &x, Vector &y) const override
+    {
+        if (smoother)
+        {
+            smoother->iterative_mode = iterative_mode;
+            smoother->MultTranspose(x, y);
+        }
+    }
+};
+}
+
+unique_ptr<Solver> VoxelGraphHierarchy::CreateCoarseSmoother(int level)
+{
+    return make_unique<CoarseSmoother>(GetCoarseMatrix(level), level == 0);
+}
+
 // Zeros the rows of P for the fine essential true dofs and the columns for the
 // coarse essential true dofs. Collective, because EliminateCols is.
 void EliminateProlongationEssentialDofs(HypreParMatrix &P,
@@ -18,7 +122,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                     int nlevels,
                     const CellOwnership &ownership,
                     FiniteElementSpace &reference_fes_,
-                    const DenseMatrix &element_matrix, Operator &fine_A_)
+                    const DenseMatrix &element_matrix, Operator &fine_A_, bool timings)
                     : fine_A(fine_A_),
                       reference_fes(reference_fes_)
 {
@@ -31,19 +135,46 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
     auto fine_operator = make_unique<VoxelGraphOperator>(
         reference_fes, *fine_graph, element_matrix);
 
+    vector<double> times(timings ? 3 * (nlevels - 1) : 0);
     for (int i = nlevels - 2; i >= 0; --i)
     {
+        const double start = timings ? MPI_Wtime() : 0.0;
         auto coarse_graph = make_unique<VoxelGraph>(fine_graph->CoarsenGraph(ownership, i));
+        const double graph_end = timings ? MPI_Wtime() : 0.0;
         prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph,
                                               ess_true_dofs[i], ess_true_dofs[i + 1]);
         EliminateProlongationEssentialDofs(*prolongations[i], ess_true_dofs[i],
                                            ess_true_dofs[i + 1]);
+        const double transfer_end = timings ? MPI_Wtime() : 0.0;
         auto coarse_operator = make_unique<VoxelGraphOperator>(
             reference_fes, *coarse_graph, *fine_operator, local_prolongation);
         coarse_matrices[i] = coarse_operator->TakeParMatrix();
         coarse_matrices[i]->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE);
         fine_operator = std::move(coarse_operator);
         fine_graph = std::move(coarse_graph);
+        if (timings)
+        {
+            times[3*i] = graph_end - start;
+            times[3*i + 1] = transfer_end - graph_end;
+            times[3*i + 2] = MPI_Wtime() - transfer_end;
+        }
+    }
+    if (timings && !times.empty())
+    {
+        vector<double> maxima(times.size());
+        MPI_Comm comm = fine_graph->GetComm();
+        MPI_Reduce(times.data(), maxima.data(), times.size(), MPI_DOUBLE, MPI_MAX, 0, comm);
+        int rank;
+        MPI_Comm_rank(comm, &rank);
+        if (rank == 0)
+        {
+            cout << "Level  Graph (s)  Prolongation (s)  Coarse operator (s) [max over ranks]\n";
+            for (int i = nlevels - 2; i >= 0; --i)
+            {
+                cout << i << "  " << maxima[3*i] << "  " << maxima[3*i + 1]
+                     << "  " << maxima[3*i + 2] << '\n';
+            }
+        }
     }
 }
 

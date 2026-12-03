@@ -20,6 +20,7 @@ int main(int argc, char *argv[])
     int nlevels = -1;
     int order = 1;
     bool dirichlet = true;
+    bool timings = false;
     string mesh_file = "";
 
     OptionsParser args(argc, argv);
@@ -29,6 +30,8 @@ int main(int argc, char *argv[])
     args.AddOption(&order, "-o", "--order", "polynomial order");
     args.AddOption(&dirichlet, "-d", "--dirichlet", "-n", "--neumann",
                    "Dirichlet or Neumann BCs");
+    args.AddOption(&timings, "-t", "--timings", "-nt", "--no-timings",
+                   "Report setup and solve times.");
     args.ParseCheck();
 
     // Generate fine mesh from image or mesh file
@@ -101,17 +104,21 @@ int main(int argc, char *argv[])
     H1_FECollection reference_fec(order, reference_mesh.Dimension());
     FiniteElementSpace reference_fes(&reference_mesh, &reference_fec);
 
+    const double setup_start = timings ? MPI_Wtime() : 0.0;
     // Create multigrid hierarchy
     // Grid cell of each local element, computed from its coordinates
     vector<CellIndex> element_to_cell = ComputeElementCells(pmesh, h);
 
-    // Owner rank of each coarse grid cell on every coarse level: the lowest
-    // rank holding fine elements in the cell.
-    CellOwnership ownership(MPI_COMM_WORLD, element_to_cell, nlevels);
+    auto graph_hierarchy = [&]()
+    {
+        // Owner rank of each coarse grid cell on every coarse level: the lowest
+        // rank holding fine elements in the cell.
+        CellOwnership ownership(MPI_COMM_WORLD, element_to_cell, nlevels);
 
-    VoxelGraphHierarchy graph_hierarchy(
-        make_unique<VoxelGraph>(pfes, std::move(element_to_cell), reference_fes), ess_dofs,
-        nlevels, ownership, reference_fes, voxel_op.GetElementMatrix(), *A);
+        return VoxelGraphHierarchy(
+            make_unique<VoxelGraph>(pfes, std::move(element_to_cell), reference_fes), ess_dofs,
+            nlevels, ownership, reference_fes, voxel_op.GetElementMatrix(), *A, timings);
+    }();
 
     Array<Operator*> operators(nlevels);
     Array<Solver*> smoothers(nlevels);
@@ -148,21 +155,7 @@ int main(int argc, char *argv[])
             continue;
         }
 
-        HypreParMatrix &coarse_A = graph_hierarchy.GetCoarseMatrix(level);
-        if (level == 0)
-        {
-            // Coarsest level
-            HypreBoomerAMG *amg = new HypreBoomerAMG(coarse_A);
-            amg->SetPrintLevel(0);
-            smoothers[level] = amg;
-        }
-        else
-        {
-            // Finer levels: smoother
-            HypreSmoother *s = new HypreSmoother(coarse_A, HypreSmoother::l1GS);
-            s->SetOperatorSymmetry(true);
-            smoothers[level] = s;
-        }
+        smoothers[level] = graph_hierarchy.CreateCoarseSmoother(level).release();
     }
 
 
@@ -176,7 +169,18 @@ int main(int argc, char *argv[])
     cg.SetPrintLevel(1);
     cg.SetOperator(graph_hierarchy.GetParOperator(nlevels - 1));
     cg.SetPreconditioner(mg);
+    const double solve_start = timings ? MPI_Wtime() : 0.0;
     cg.Mult(B, X);
+    if (timings)
+    {
+        double elapsed[] = {solve_start - setup_start, MPI_Wtime() - solve_start};
+        double maxima[2];
+        MPI_Reduce(elapsed, maxima, 2, MPI_DOUBLE, MPI_MAX, 0, pfes.GetComm());
+        if (Mpi::Root())
+        {
+            cout << "Multigrid setup (s) " << maxima[0] << "\nCG solve (s) " << maxima[1] << '\n';
+        }
+    }
 
     voxel_op.RecoverFEMSolution(X,b,x);
     x.SaveAsOne("sol.gf");
