@@ -63,8 +63,7 @@ int ChildIndex(const CellIndex &cell);
 // (coarse elements) on that cell.
 //
 //   1. Each rank sends (level, coarse cell) for every distinct ancestor of its
-//      fine cells to a directory rank. Currently the root is the directory
-//      rank for every cell.
+//      fine cells to a directory rank selected by hashing the level and cell.
 //   2. The directory rank determines the owner of each coarse cell, which is
 //      the smallest-indexed rank with fine elements on that cell.
 //   3. The directory replies to every contributor with the owner, and to the

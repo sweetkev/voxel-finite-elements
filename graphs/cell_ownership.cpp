@@ -1,5 +1,6 @@
 #include "cell_ownership.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <unordered_set>
 
 CellIndex AncestorCell(const CellIndex &cell, int current_level, int coarse_level)
@@ -44,9 +45,16 @@ CellOwnership::CellOwnership(MPI_Comm comm_, const vector<CellIndex> &fine_cells
     const int ncoarsenings = fine_level;
     if (ncoarsenings <= 0) { return; }
 
-    // Directory rank of a coarse cell. For now the root collects every cell;
-    // a distributed directory only needs to change this function.
-    auto directory_rank = [](int level, const CellIndex &cell) { return 0; };
+    // Every contributor must route the same (level, cell) to the same rank.
+    auto directory_rank = [nranks](int level, const CellIndex &cell)
+    {
+        std::uint32_t hash = level;
+        for (int coord : cell.ijk)
+        {
+            hash = (hash ^ static_cast<std::uint32_t>(coord)) * 16777619u;
+        }
+        return (hash ^ (hash >> 16)) % nranks;
+    };
 
     // 1. Send each distinct (level, ancestor cell) to its directory rank.
     // Sends vectors [level, i, j, k]

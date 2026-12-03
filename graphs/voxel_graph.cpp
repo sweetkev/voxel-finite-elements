@@ -141,10 +141,11 @@ VoxelGraph::VoxelGraph(const ParFiniteElementSpace &pfes,
       elements.push_back(e);
    }
 
-   CreateReferenceDofMap();
-   CreateBrokenToLocalDofMap();
-
-   ReindexDofs(pfes);
+   // The H1 element-to-dof table already uses MFEM's local numbering.
+   num_local_dofs = pfes.GetNDofs();
+   broken_to_local_dof.resize(element_to_dof.Size_of_connections());
+   std::copy_n(element_to_dof.GetJ(), broken_to_local_dof.size(),
+               broken_to_local_dof.begin());
    dof_truedof = pfes.Dof_TrueDof_Matrix();
    CreateBrokenToTrueDofMatrix();
 }
@@ -838,29 +839,4 @@ int VoxelGraph::GetNeighborDof(const CellIndex &e_cell, int e_dof,
         neighbor_ref_element += (neighbor_cell[i] - e_cell[i] + 1) * pow(3, i);
     }
     return local_to_neighbor_dof_map(e_dof, neighbor_ref_element);
-}
-
-
-void VoxelGraph::ReindexDofs(const FiniteElementSpace &fes)
-{
-    int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
-    int nldofs = num_local_dofs;
-    int ne = graph.Size();
-    int nbdofs = dofs_per_elem * ne;
-    vector<int> voxel_to_mfem(nldofs);
-    for (int mfem_dof = 0; mfem_dof < nldofs; ++mfem_dof)
-    {
-        int e = fes.GetElementForDof(mfem_dof);
-        int local_mfem_index = fes.GetLocalDofForDof(mfem_dof);
-        int broken_dof = e * dofs_per_elem + local_mfem_index;
-        int voxel_dof = broken_to_local_dof[broken_dof];
-        voxel_to_mfem[voxel_dof] = mfem_dof;
-    }
-
-    for (int bdof = 0; bdof < nbdofs; ++bdof)
-    {
-        int voxel_dof = broken_to_local_dof[bdof];
-        int mfem_dof = voxel_to_mfem[voxel_dof];
-        broken_to_local_dof[bdof] = mfem_dof;
-    }
 }

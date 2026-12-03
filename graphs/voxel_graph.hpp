@@ -192,7 +192,4 @@ private:
     // Same as above, for elements in grid cells e_cell and neighbor_cell.
     int GetNeighborDof(const CellIndex &e_cell, int e_dof,
                        const CellIndex &neighbor_cell) const;
-
-    // Reindex DOFs to match MFEM's labeling.
-    void ReindexDofs(const FiniteElementSpace &fes);
 };
