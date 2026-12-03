@@ -71,9 +71,10 @@ public:
     }
     int TrueSize() const { return num_true_dofs; }
     HYPRE_BigInt GlobalTrueSize() const { return global_true_dofs; }
-    HYPRE_BigInt GlobalTrueDof(int broken_dof) const
+    // True DOFs are interleaved by component at each scalar node.
+    HYPRE_BigInt GlobalTrueDof(int broken_dof, int component = 0) const
     {
-        return local_to_true[broken_to_local_dof[broken_dof]];
+        return local_to_true[broken_to_local_dof[broken_dof]] + component;
     }
 
     // Boolean assembly map, constructed only when assembling a coarse matrix.
@@ -118,6 +119,7 @@ private:
     // Size is (ne * dofs_per_element).
     vector<int> broken_to_local_dof;
 
+    // Global true DOF of component zero for each local scalar node.
     vector<HYPRE_BigInt> local_to_true;
     Array<HYPRE_BigInt> true_partition;
     HYPRE_BigInt global_true_dofs;

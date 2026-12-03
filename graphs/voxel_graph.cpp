@@ -123,6 +123,9 @@ VoxelGraph::VoxelGraph(const ParFiniteElementSpace &pfes,
       element_to_cell(std::move(element_to_cell_)),
       reference_fes(reference_fes_)
 {
+   MFEM_VERIFY(pfes.GetVDim() == reference_fes.GetVDim() &&
+               (pfes.GetVDim() == 1 || pfes.GetOrdering() == Ordering::byVDIM),
+               "Expected matching vector dimensions and interleaved true DOFs.");
    // Element-to-element table is (element-to-dof) * (dof-to-element)
    const Table &element_to_dof = pfes.GetElementToDofTable();
    unique_ptr<Table> dof_to_element(Transpose(element_to_dof));
@@ -143,7 +146,10 @@ VoxelGraph::VoxelGraph(const ParFiniteElementSpace &pfes,
    true_partition.SetSize(HYPRE_AssumedPartitionCheck() ? 2 : element_offsets.size());
    copy_n(pfes.GetTrueDofOffsets(), true_partition.Size(), true_partition.GetData());
    local_to_true.resize(num_local_dofs);
-   for (int i = 0; i < num_local_dofs; ++i) { local_to_true[i] = pfes.GetGlobalTDofNumber(i); }
+   for (int i = 0; i < num_local_dofs; ++i)
+   {
+      local_to_true[i] = pfes.GetGlobalTDofNumber(pfes.DofToVDof(i, 0));
+   }
 }
 
 int VoxelGraph::ElementRank(int global_e) const
@@ -164,8 +170,8 @@ void VoxelGraph::FindOffRankNeighbors(const ParFiniteElementSpace &pfes)
    {
       Array<int> dofs;
       pfes.GetVertexDofs(v, dofs);
-      const HYPRE_BigInt gv = pfes.GetGlobalTDofNumber(dofs[0]);
-      return (int)gv;
+      const int vdof = pfes.DofToVDof(dofs[0], 0);
+      return static_cast<int>(pfes.GetGlobalTDofNumber(vdof) / pfes.GetVDim());
    };
 
    // Send [global vertex, global element] for every local element at every
@@ -725,28 +731,40 @@ void VoxelGraph::NumberTrueDofs()
         }
     }
 
-    num_true_dofs = ntruedofs;
-    global_true_dofs = truedof_offsets.back();
+    const int vdim = reference_fes.GetVDim();
+    num_true_dofs = vdim * ntruedofs;
+    global_true_dofs = HYPRE_BigInt(truedof_offsets.back()) * vdim;
     true_partition = HyprePartitioning(truedof_offsets, rank);
+    for (auto &offset : true_partition) { offset *= vdim; }
+    for (auto &dof : local_to_true) { dof *= vdim; }
 }
 
 unique_ptr<HypreParMatrix> VoxelGraph::MakeBrokenToTrueDofMatrix() const
 {
     const int ndof = reference_fes.GetFE(0)->GetDof();
-    const int n = Size() * ndof;
+    const int vdim = reference_fes.GetVDim();
+    const int n = Size() * ndof * vdim;
     auto rows = HyprePartitioning(element_offsets, rank);
-    for (auto &offset : rows) { offset *= ndof; }
+    for (auto &offset : rows) { offset *= ndof * vdim; }
     Array<int> I(n + 1);
     Array<HYPRE_BigInt> J(n);
     Vector ones(n);
     ones = 1.0;
-    for (int i = 0; i < n; ++i)
+    // MFEM element matrices order the scalar nodes within each component.
+    int row = 0;
+    for (int e = 0; e < Size(); ++e)
     {
-        I[i] = i;
-        J[i] = GlobalTrueDof(i);
+        for (int c = 0; c < vdim; ++c)
+        {
+            for (int i = 0; i < ndof; ++i, ++row)
+            {
+                I[row] = row;
+                J[row] = GlobalTrueDof(e * ndof + i, c);
+            }
+        }
     }
     I[n] = n;
-    return make_unique<HypreParMatrix>(comm, n, HYPRE_BigInt(GlobalNE()) * ndof,
+    return make_unique<HypreParMatrix>(comm, n, HYPRE_BigInt(GlobalNE()) * ndof * vdim,
                                        GlobalTrueSize(), I.GetData(), J.GetData(),
                                        ones.GetData(), rows.GetData(), TruePartition());
 }

@@ -10,8 +10,9 @@ VoxelOperator::VoxelOperator(const ParBilinearForm &form)
       broken_x(restriction.Height(), Device::GetDeviceMemoryType()),
       broken_y(restriction.Height(), Device::GetDeviceMemoryType())
 {
-    MFEM_VERIFY(fes.GetVDim() == 1, "VoxelOperator requires a scalar space.");
     form.ComputeElementMatrix(0, element_matrix);
+    MFEM_VERIFY(element_matrix.Height() == fes.GetFE(0)->GetDof() * fes.GetVDim(),
+                "Element matrix must act on all components of the voxel space.");
 }
 
 void VoxelOperator::Mult(const Vector &x, Vector &y) const

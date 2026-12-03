@@ -34,7 +34,7 @@ void VoxelGraphOperator::ParallelAssemble()
 void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
                                    const DenseTensor &local_prolongation, CoarseOperator method)
 {
-    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
+    const int dofs_per_elem = local_prolongation.SizeI();
 
     // For a uniform element matrix only the child position affects its
     // contribution to a parent.
@@ -134,7 +134,7 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
 
 void VoxelGraphOperator::SetElementBlocks(real_t *blocks, size_t stride)
 {
-    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
+    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof() * reference_fes.GetVDim();
     const int ne = graph.Size();
     const int nbdofs = ne * dofs_per_elem;
     A_hat = SparseMatrix(nbdofs, nbdofs);

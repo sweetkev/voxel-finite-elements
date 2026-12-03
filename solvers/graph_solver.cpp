@@ -27,6 +27,7 @@ int main(int argc, char *argv[])
     string file = "../pgm_files/australia.pgm";
     int nlevels = -1;
     int order = 1;
+    string problem = "poisson";
     string coarsening = "graph";
     string coarse_operator = "galerkin";
     bool dirichlet = true;
@@ -43,11 +44,15 @@ int main(int argc, char *argv[])
                    "Coarse operator: galerkin or rediscretized.");
     args.AddOption(&nlevels, "-nl", "--nlevels", "number of multigrid levels");
     args.AddOption(&order, "-o", "--order", "polynomial order");
+    args.AddOption(&problem, "-p", "--problem", "Problem: poisson (p) or elasticity (e).");
     args.AddOption(&dirichlet, "-d", "--dirichlet", "-n", "--neumann",
                    "Dirichlet or Neumann BCs");
     args.AddOption(&timings, "-t", "--timings", "-nt", "--no-timings",
                    "Report setup and solve times.");
     args.ParseCheck();
+    const bool elasticity = problem == "elasticity" || problem == "e";
+    MFEM_VERIFY(elasticity || problem == "poisson" || problem == "p",
+                "--problem expects poisson or elasticity.");
     MFEM_VERIFY(coarsening == "graph" || coarsening == "naive",
                 "--coarsening expects graph or naive.");
     MFEM_VERIFY(coarse_operator == "galerkin" || coarse_operator == "rediscretized",
@@ -87,7 +92,8 @@ int main(int argc, char *argv[])
 
     // Set up problem in parallel
     H1_FECollection fec(order, pmesh.Dimension());
-    ParFiniteElementSpace pfes(&pmesh, &fec);
+    const int vdim = elasticity ? pmesh.Dimension() : 1;
+    ParFiniteElementSpace pfes(&pmesh, &fec, vdim, Ordering::byVDIM);
 
     Array<int> ess_dofs;
     if (dirichlet)
@@ -95,19 +101,34 @@ int main(int argc, char *argv[])
         pfes.GetBoundaryTrueDofs(ess_dofs);
     }
 
+    ConstantCoefficient one(1.0), lambda(3846.0), mu(5769.0);
     ParBilinearForm a(&pfes);
     // On affine voxels both integrands have degree at most 2*order per axis.
     const auto &rule = IntRules.Get(pmesh.GetTypicalElementGeometry(), 2 * order);
-    a.AddDomainIntegrator(new DiffusionIntegrator(&rule));
-    a.AddDomainIntegrator(new MassIntegrator(&rule));
+    if (elasticity)
+    {
+        auto *stiffness = new ElasticityIntegrator(lambda, mu);
+        stiffness->SetIntRule(&rule);
+        a.AddDomainIntegrator(stiffness);
+        a.AddDomainIntegrator(new VectorMassIntegrator(one, &rule));
+    }
+    else
+    {
+        a.AddDomainIntegrator(new DiffusionIntegrator(&rule));
+        a.AddDomainIntegrator(new MassIntegrator(&rule));
+    }
     VoxelOperator voxel_op(a);
 
     ParGridFunction x(&pfes);
     x = 0.0;
 
-    ConstantCoefficient one(1.0);
+    Vector force(vdim);
+    force = 0.0;
+    force[vdim - 1] = -235.0;
+    VectorConstantCoefficient body_force(force);
     ParLinearForm b(&pfes);
-    b.AddDomainIntegrator(new DomainLFIntegrator(one));
+    if (elasticity) { b.AddDomainIntegrator(new VectorDomainLFIntegrator(body_force)); }
+    else { b.AddDomainIntegrator(new DomainLFIntegrator(one)); }
     b.Assemble();
 
     Operator *system = nullptr;
@@ -118,7 +139,7 @@ int main(int argc, char *argv[])
     //create reference mesh for fespace
     Mesh reference_mesh = CreateReferenceMesh(pmesh.Dimension());
     H1_FECollection reference_fec(order, reference_mesh.Dimension());
-    FiniteElementSpace reference_fes(&reference_mesh, &reference_fec);
+    FiniteElementSpace reference_fes(&reference_mesh, &reference_fec, vdim, Ordering::byVDIM);
 
     const double setup_start = timings ? MPI_Wtime() : 0.0;
     // Create multigrid hierarchy

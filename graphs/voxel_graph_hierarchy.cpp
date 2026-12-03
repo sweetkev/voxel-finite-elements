@@ -10,6 +10,7 @@ namespace
 class CoarseSmoother : public Solver
 {
     const bool coarsest;
+    const int vdim;
     MPI_Comm active = MPI_COMM_NULL;
     unique_ptr<HypreParMatrix> active_matrix;
     unique_ptr<Solver> smoother;
@@ -22,7 +23,8 @@ class CoarseSmoother : public Solver
     }
 
 public:
-    CoarseSmoother(HypreParMatrix &A, bool coarsest_) : coarsest(coarsest_)
+    CoarseSmoother(HypreParMatrix &A, bool coarsest_, int vdim_)
+        : coarsest(coarsest_), vdim(vdim_)
     {
         SetOperator(A);
     }
@@ -71,6 +73,7 @@ public:
         if (coarsest)
         {
             auto amg = make_unique<HypreBoomerAMG>(matrix);
+            if (vdim > 1) { amg->SetSystemsOptions(vdim, /*order_bynodes=*/false); }
             amg->SetPrintLevel(0);
             smoother = std::move(amg);
         }
@@ -104,7 +107,7 @@ public:
 
 unique_ptr<Solver> VoxelGraphHierarchy::CreateCoarseSmoother(int level)
 {
-    return make_unique<CoarseSmoother>(GetCoarseMatrix(level), level == 0);
+    return make_unique<CoarseSmoother>(GetCoarseMatrix(level), level == 0, reference_fes.GetVDim());
 }
 
 // Zeros the rows of P for the fine essential true dofs and the columns for the
@@ -211,12 +214,20 @@ void VoxelGraphHierarchy::CreateLocalProlongation(int dim)
     IsoparametricTransformation isotr;
     isotr.SetIdentityTransformation(geom);
 
-    local_prolongation.SetSize(ldof, ldof, nmat);
+    const int vdim = reference_fes.GetVDim();
+    local_prolongation.SetSize(ldof * vdim, ldof * vdim, nmat);
+    local_prolongation = 0.0;
+    DenseMatrix scalar_block(ldof);
 
     for (int i = 0; i < nmat; i++)
     {
         isotr.SetPointMat(pmats(i));
-        fe->GetLocalInterpolation(isotr, local_prolongation(i));
+        fe->GetLocalInterpolation(isotr, scalar_block);
+        auto &block = local_prolongation(i);
+        for (int c = 0; c < vdim; ++c)
+        {
+            block.SetSubMatrix(c * ldof, c * ldof, scalar_block);
+        }
     }
 }
 
@@ -226,16 +237,17 @@ unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
 {
     const auto &parents = fine_graph.GetFineToCoarseElementMap();
     const int ndof = reference_fes.GetFE(0)->GetDof();
+    const int vdim = reference_fes.GetVDim();
     const int nrows = fine_graph.TrueSize();
     const auto first = fine_graph.FirstTrueDof();
 
     // Traces of the child interpolation agree on shared nodes. Use one
-    // incident element on the row owner for each fine true dof.
-    vector<int> representative(nrows, -1);
+    // incident element for all components of an owned scalar node.
+    vector<int> representative(nrows / vdim, -1);
     for (int i = 0; i < fine_graph.Size() * ndof; ++i)
     {
         const auto row = fine_graph.GlobalTrueDof(i) - first;
-        if (row >= 0 && row < nrows) { representative[row] = i; }
+        if (row >= 0 && row < nrows) { representative[row / vdim] = i; }
     }
 
     // Fetch the coarse true columns of each remote parent needed by this rank.
@@ -284,22 +296,28 @@ unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
     Array<HYPRE_BigInt> J;
     Array<real_t> values;
     I[0] = 0;
-    for (int row = 0; row < nrows; ++row)
+    int row = 0;
+    for (int i : representative)
     {
-        const int i = representative[row];
         const int e = i / ndof, ldof = i % ndof;
         const int parent = parents[e];
         const bool local = local_parent(parent);
         const int base = local ? (parent - first_parent) * ndof : remote_offset.at(parent);
         const auto &block = local_prolongation(ChildIndex(fine_graph.GetElementCell(e)));
-        for (int j = 0; j < ndof; ++j)
+        // Each component uses the same scalar interpolation stencil.
+        for (int c = 0; c < vdim; ++c)
         {
-            const real_t weight = block(ldof, j);
-            if (weight == 0.0) { continue; }
-            J.Append(local ? coarse_graph.GlobalTrueDof(base + j) : remote_columns[base + j]);
-            values.Append(weight);
+            for (int j = 0; j < ndof; ++j)
+            {
+                const real_t weight = block(ldof, j);
+                if (weight == 0.0) { continue; }
+                const auto column = local ? coarse_graph.GlobalTrueDof(base + j)
+                                          : remote_columns[base + j];
+                J.Append(column + c);
+                values.Append(weight);
+            }
+            I[++row] = J.Size();
         }
-        I[row + 1] = J.Size();
     }
     auto P = make_unique<HypreParMatrix>(comm, nrows, fine_graph.GlobalTrueSize(),
         coarse_graph.GlobalTrueSize(), I.GetData(), J.GetData(), values.GetData(),

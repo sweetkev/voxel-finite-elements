@@ -2,7 +2,7 @@
 
 #include "mfem.hpp"
 
-// Symmetric scalar H1 operator on congruent voxels with constant coefficients.
+// Symmetric H1 operator on congruent voxels with constant coefficients.
 // MFEM uses the space's prolongation and restriction to form the true-DOF system.
 class VoxelOperator : public mfem::Operator
 {
