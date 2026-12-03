@@ -9,6 +9,14 @@
 using namespace mfem;
 using namespace std;
 
+ParMesh LoadParMesh(const string &prefix)
+{
+    const string name = MakeParFilename(prefix + ".", Mpi::WorldRank());
+    ifstream part(name);
+    MFEM_VERIFY(part, "Cannot open mesh partition " << name);
+    return ParMesh(MPI_COMM_WORLD, part, false);
+}
+
 int main(int argc, char *argv[])
 {
     // Initialize MPI and hypre.
@@ -19,13 +27,17 @@ int main(int argc, char *argv[])
     string file = "../pgm_files/australia.pgm";
     int nlevels = -1;
     int order = 1;
+    string coarsening = "graph";
     bool dirichlet = true;
     bool timings = false;
     string mesh_file = "";
+    string prefix;
 
     OptionsParser args(argc, argv);
     args.AddOption(&file, "-f", "--file", "image file to use");
     args.AddOption(&mesh_file, "-m", "--mesh", "mesh file to use instead of image");
+    args.AddOption(&prefix, "-pm", "--partitioned-mesh", "Prefix of rank-numbered MFEM mesh files.");
+    args.AddOption(&coarsening, "-c", "--coarsening", "Coarsening method: graph or naive.");
     args.AddOption(&nlevels, "-nl", "--nlevels", "number of multigrid levels");
     args.AddOption(&order, "-o", "--order", "polynomial order");
     args.AddOption(&dirichlet, "-d", "--dirichlet", "-n", "--neumann",
@@ -33,29 +45,27 @@ int main(int argc, char *argv[])
     args.AddOption(&timings, "-t", "--timings", "-nt", "--no-timings",
                    "Report setup and solve times.");
     args.ParseCheck();
+    MFEM_VERIFY(coarsening == "graph" || coarsening == "naive",
+                "--coarsening expects graph or naive.");
+    const auto method = coarsening == "naive" ? Coarsening::Naive : Coarsening::Graph;
 
-    // Generate fine mesh from image or mesh file
-    unique_ptr<VoxelImage> image_ptr;
-    if (mesh_file.empty())
+    ParMesh pmesh = [&]()
     {
-        image_ptr = make_unique<VoxelImage>(file);
-    }
-    else
-    {
-        image_ptr = make_unique<VoxelImage>(Mesh(mesh_file));
-    }
-    VoxelImage &image = *image_ptr;
-    Mesh mesh = image.MakeMesh();
-
-    // All elements are identical squares/cubes with side length h
-    const real_t h = image.GetCellSize();
+        if (!prefix.empty()) { return LoadParMesh(prefix); }
+        VoxelImage image = mesh_file.empty() ? VoxelImage(file) : VoxelImage(Mesh(mesh_file));
+        Mesh mesh = image.MakeMesh();
+        return ParMesh(MPI_COMM_WORLD, mesh);
+    }();
+    // Use the same spacing for cell indices and the level count on every rank.
+    real_t h = Mpi::Root() ? pmesh.GetElementSize(0) : 0.0;
+    MPI_Bcast(&h, 1, MPITypeMap<real_t>::mpi_type, 0, pmesh.GetComm());
 
     // If nlevels was not specified, coarsen until smallest dimension is 1
     if (nlevels < 0)
     {
         Vector bb_min;
         Vector bb_max;
-        mesh.GetBoundingBox(bb_min, bb_max, 0);
+        pmesh.GetBoundingBox(bb_min, bb_max, 0);
         Vector lengths(bb_max);
         lengths -= bb_min;
         real_t n = lengths.Min() / h;
@@ -69,8 +79,7 @@ int main(int argc, char *argv[])
     }
 
     // Set up problem in parallel
-    ParMesh pmesh(MPI_COMM_WORLD, mesh);
-    H1_FECollection fec(order, mesh.Dimension());
+    H1_FECollection fec(order, pmesh.Dimension());
     ParFiniteElementSpace pfes(&pmesh, &fec);
 
     Array<int> ess_dofs;
@@ -100,7 +109,7 @@ int main(int argc, char *argv[])
     unique_ptr<Operator> A(system);
 
     //create reference mesh for fespace
-    Mesh reference_mesh = CreateReferenceMesh(mesh.Dimension());
+    Mesh reference_mesh = CreateReferenceMesh(pmesh.Dimension());
     H1_FECollection reference_fec(order, reference_mesh.Dimension());
     FiniteElementSpace reference_fes(&reference_mesh, &reference_fec);
 
@@ -117,7 +126,7 @@ int main(int argc, char *argv[])
 
         return VoxelGraphHierarchy(
             make_unique<VoxelGraph>(pfes, std::move(element_to_cell), reference_fes), ess_dofs,
-            nlevels, ownership, reference_fes, voxel_op.GetElementMatrix(), *A, timings);
+            nlevels, ownership, reference_fes, voxel_op.GetElementMatrix(), *A, timings, method);
     }();
 
     Array<Operator*> operators(nlevels);

@@ -122,7 +122,8 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                     int nlevels,
                     const CellOwnership &ownership,
                     FiniteElementSpace &reference_fes_,
-                    const DenseMatrix &element_matrix, Operator &fine_A_, bool timings)
+                    const DenseMatrix &element_matrix, Operator &fine_A_, bool timings,
+                    Coarsening coarsening)
                     : fine_A(fine_A_),
                       reference_fes(reference_fes_)
 {
@@ -139,7 +140,8 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
     for (int i = nlevels - 2; i >= 0; --i)
     {
         const double start = timings ? MPI_Wtime() : 0.0;
-        auto coarse_graph = make_unique<VoxelGraph>(fine_graph->CoarsenGraph(ownership, i));
+        auto coarse_graph = make_unique<VoxelGraph>(coarsening == Coarsening::Naive
+            ? fine_graph->CoarsenNaive(ownership, i) : fine_graph->CoarsenGraph(ownership, i));
         const double graph_end = timings ? MPI_Wtime() : 0.0;
         prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph,
                                               ess_true_dofs[i], ess_true_dofs[i + 1]);

@@ -8,6 +8,8 @@
 using namespace mfem;
 using namespace std;
 
+enum class Coarsening { Graph, Naive };
+
 class VoxelGraph
 {
 public:
@@ -36,6 +38,9 @@ public:
     //   3. Each owner asks the ranks holding neighbors outside its cells for
     //      their coarse elements, then builds the coarse adjacency.
     VoxelGraph CoarsenGraph(const CellOwnership &ownership, int coarse_level);
+
+    // One element per occupied parent cell. All touching parents share DOFs.
+    VoxelGraph CoarsenNaive(const CellOwnership &ownership, int coarse_level);
 
     // Global number of local element e. Elements are numbered contiguously by
     // rank (like the values in CSR format).

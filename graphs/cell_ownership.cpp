@@ -3,6 +3,19 @@
 #include <cstdint>
 #include <unordered_set>
 
+namespace
+{
+int DirectoryRank(int level, const CellIndex &cell, int nranks)
+{
+    std::uint32_t hash = level;
+    for (int coord : cell.ijk)
+    {
+        hash = (hash ^ static_cast<std::uint32_t>(coord)) * 16777619u;
+    }
+    return (hash ^ (hash >> 16)) % nranks;
+}
+}
+
 CellIndex AncestorCell(const CellIndex &cell, int current_level, int coarse_level)
 {
     // Each coarsening halves the cell index, so the ancestor is
@@ -43,17 +56,6 @@ CellOwnership::CellOwnership(MPI_Comm comm_, const vector<CellIndex> &fine_cells
     const int ncoarsenings = fine_level;
     if (ncoarsenings <= 0) { return; }
 
-    // Every contributor must route the same (level, cell) to the same rank.
-    auto directory_rank = [nranks](int level, const CellIndex &cell)
-    {
-        std::uint32_t hash = level;
-        for (int coord : cell.ijk)
-        {
-            hash = (hash ^ static_cast<std::uint32_t>(coord)) * 16777619u;
-        }
-        return (hash ^ (hash >> 16)) % nranks;
-    };
-
     // 1. Send each distinct (level, ancestor cell) to its directory rank.
     // Sends vectors [level, i, j, k]
     vector<vector<int>> requests(nranks);
@@ -67,7 +69,7 @@ CellOwnership::CellOwnership(MPI_Comm comm_, const vector<CellIndex> &fine_cells
                 const CellIndex cell = AncestorCell(fine_cell, fine_level, level);
                 // If this ancestor was already seen, so were all coarser ones.
                 if (!seen[level].insert(cell).second) { break; }
-                vector<int> &buf = requests[directory_rank(level, cell)];
+                vector<int> &buf = requests[DirectoryRank(level, cell, nranks)];
                 buf.insert(buf.end(), {level, cell[0], cell[1], cell[2]});
             }
         }
@@ -102,6 +104,55 @@ CellOwnership::CellOwnership(MPI_Comm comm_, const vector<CellIndex> &fine_cells
         {
             const CellIndex cell(request[j + 1], request[j + 2], request[j + 3]);
             owner[request[j]].emplace(cell, owners[pos++]);
+        }
+    }
+}
+
+void CellOwnership::LookupElementNumbers(int level, const vector<CellIndex> &owned,
+                                         int first, unordered_map<CellIndex, int> &numbers) const
+{
+    int nranks;
+    MPI_Comm_size(comm, &nranks);
+    vector<vector<int>> publish(nranks), queries(nranks);
+    for (int e = 0; e < (int)owned.size(); ++e)
+    {
+        const auto &cell = owned[e];
+        numbers[cell] = first + e;
+        auto &buf = publish[DirectoryRank(level, cell, nranks)];
+        buf.insert(buf.end(), {cell[0], cell[1], cell[2], first + e});
+    }
+    if (nranks == 1) { return; }
+
+    for (const auto &[cell, id] : numbers)
+    {
+        if (id >= 0) { continue; }
+        auto &buf = queries[DirectoryRank(level, cell, nranks)];
+        buf.insert(buf.end(), cell.ijk.begin(), cell.ijk.end());
+    }
+    vector<int> counts;
+    const auto records = Exchange(comm, publish, counts);
+    unordered_map<CellIndex, int> directory;
+    for (size_t i = 0; i < records.size(); i += 4)
+    {
+        directory.emplace(CellIndex(records[i], records[i+1], records[i+2]), records[i+3]);
+    }
+    const auto requests = Exchange(comm, queries, counts);
+    vector<vector<int>> replies(nranks);
+    for (int r = 0, i = 0; r < nranks; ++r)
+    {
+        for (int end = i + counts[r]; i < end; i += 3)
+        {
+            auto it = directory.find(CellIndex(requests[i], requests[i+1], requests[i+2]));
+            replies[r].push_back(it == directory.end() ? -1 : it->second);
+        }
+    }
+    const auto ids = Exchange(comm, replies, counts);
+    size_t pos = 0;
+    for (const auto &buf : queries)
+    {
+        for (size_t i = 0; i < buf.size(); i += 3)
+        {
+            numbers.at(CellIndex(buf[i], buf[i+1], buf[i+2])) = ids[pos++];
         }
     }
 }

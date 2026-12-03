@@ -19,7 +19,7 @@ public:
                         const CellOwnership &ownership,
                         FiniteElementSpace &reference_fes,
                         const DenseMatrix &element_matrix, Operator &fine_A,
-                        bool timings = false);
+                        bool timings = false, Coarsening coarsening = Coarsening::Graph);
 
     // Parallel operator on the given level (0 is coarsest). On the finest
     // level this is fine_A.

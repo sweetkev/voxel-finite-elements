@@ -90,6 +90,12 @@ public:
 
     int NumLevels() const { return nlevels; }
 
+    // For one element per occupied cell: publish the contiguous numbers of
+    // owned cells and fill the requested entries (initialized to -1).
+    // Unoccupied cells keep -1. Collective on comm.
+    void LookupElementNumbers(int level, const vector<CellIndex> &owned, int first,
+                              unordered_map<CellIndex, int> &numbers) const;
+
     // Owner of grid cell `cell` on coarse `level`. Only valid for cells
     // containing local fine elements.
     int GetOwner(int level, const CellIndex &cell) const
