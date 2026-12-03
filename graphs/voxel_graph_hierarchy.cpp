@@ -91,62 +91,86 @@ unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
     const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph,
     Array<int> &coarse_ess_true_dofs, const Array<int> &fine_ess_true_dofs)
 {
-    const vector<int> &fine_to_coarse_element_map = fine_graph.GetFineToCoarseElementMap();
-    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
-    const int fine_nbdofs = fine_graph.Size() * dofs_per_elem;
+    const auto &parents = fine_graph.GetFineToCoarseElementMap();
+    const int ndof = reference_fes.GetFE(0)->GetDof();
+    const int nrows = fine_graph.TrueSize();
+    const auto first = fine_graph.FirstTrueDof();
 
-    HypreParMatrix &fine_Lambda = fine_graph.GetBrokenToTrueDofMatrix();
-    HypreParMatrix &coarse_Lambda = coarse_graph.GetBrokenToTrueDofMatrix();
-
-    // Broken prolongation P-hat from coarse broken dofs to fine broken dofs. The
-    // rows of local fine element e hold the local prolongation of e's
-    // position in its coarse element, in the columns of the coarse element's
-    // broken dofs.
-    Array<int> I(fine_nbdofs + 1);
-    Array<HYPRE_BigInt> J;
-    J.Reserve(fine_nbdofs * dofs_per_elem);
-    Array<real_t> values;
-    values.Reserve(fine_nbdofs * dofs_per_elem);
-    I[0] = 0;
-    for (int fine_e = 0; fine_e < fine_graph.Size(); ++fine_e)
+    // Traces of the child interpolation agree on shared nodes. Use one
+    // incident element on the row owner for each fine true dof.
+    vector<int> representative(nrows, -1);
+    for (int i = 0; i < fine_graph.Size() * ndof; ++i)
     {
-        const int coarse_e = fine_to_coarse_element_map[fine_e];
-        const DenseMatrix &block =
-            local_prolongation(ChildIndex(fine_graph.GetElementCell(fine_e)));
+        const auto row = fine_graph.GlobalTrueDof(i) - first;
+        if (row >= 0 && row < nrows) { representative[row] = i; }
+    }
 
-        for (int rf = 0; rf < dofs_per_elem; ++rf)
+    // Fetch the coarse true columns of each remote parent needed by this rank.
+    MPI_Comm comm = fine_graph.GetComm();
+    int nranks;
+    MPI_Comm_size(comm, &nranks);
+    const int first_parent = coarse_graph.GlobalElementNumber(0);
+    auto local_parent = [&](int parent)
+    {
+        return parent >= first_parent && parent < first_parent + coarse_graph.Size();
+    };
+    vector<vector<int>> requests(nranks);
+    unordered_map<int, int> remote_offset;
+    for (int i : representative)
+    {
+        MFEM_VERIFY(i >= 0, "Owned true dof has no incident element.");
+        const int parent = parents[i / ndof];
+        if (!local_parent(parent) && remote_offset.emplace(parent, 0).second)
         {
-            const int row = fine_e * dofs_per_elem + rf;
-            for (int rc = 0; rc < dofs_per_elem; ++rc)
-            {
-                if (block(rf, rc) == 0.0) { continue; }
-                J.Append((HYPRE_BigInt)coarse_e * dofs_per_elem + rc);
-                values.Append(block(rf, rc));
-            }
-            I[row + 1] = J.Size();
+            requests[coarse_graph.ElementRank(parent)].push_back(parent);
         }
     }
-    const HypreParMatrix P_broken(fine_Lambda.GetComm(), fine_nbdofs,
-                                  fine_Lambda.GetGlobalNumRows(),
-                                  coarse_Lambda.GetGlobalNumRows(),
-                                  I.GetData(), J.GetData(), values.GetData(),
-                                  fine_Lambda.RowPart(), coarse_Lambda.RowPart());
+    vector<int> counts;
+    const auto requested = Exchange(comm, requests, counts);
+    vector<vector<HYPRE_BigInt>> replies(nranks);
+    int pos = 0, offset = 0;
+    for (int rank = 0; rank < nranks; ++rank)
+    {
+        for (int parent : requests[rank])
+        {
+            remote_offset.at(parent) = offset;
+            offset += ndof;
+        }
+        for (int k = 0; k < counts[rank]; ++k)
+        {
+            const int base = (requested[pos++] - first_parent) * ndof;
+            for (int j = 0; j < ndof; ++j)
+            {
+                replies[rank].push_back(coarse_graph.GlobalTrueDof(base + j));
+            }
+        }
+    }
+    const auto remote_columns = Exchange(comm, replies, counts);
 
-    // P = D^{-1} * Lambda_f^T * P-hat * Lambda_c
-    // Lambda_f^T sums the rows of P-hat over the broken copies of
-    // each fine true dof. Every copy interpolates the same continuous coarse
-    // function, so the copies' rows are equal and D^{-1}, with D the number of
-    // copies of each fine true dof, turns the sum into that common row.
-    const unique_ptr<HypreParMatrix> fine_Lambda_T(fine_Lambda.Transpose());
-    const unique_ptr<HypreParMatrix> LtP(ParMult(fine_Lambda_T.get(), &P_broken, true));
-    unique_ptr<HypreParMatrix> P(ParMult(LtP.get(), &coarse_Lambda, true));
-
-    Vector ones(fine_Lambda.Height());
-    ones = 1.0;
-    Vector inverse_copies(fine_Lambda.Width());
-    fine_Lambda.MultTranspose(ones, inverse_copies);
-    for (real_t &copies : inverse_copies) { copies = 1.0 / copies; }
-    P->ScaleRows(inverse_copies);
+    Array<int> I(nrows + 1);
+    Array<HYPRE_BigInt> J;
+    Array<real_t> values;
+    I[0] = 0;
+    for (int row = 0; row < nrows; ++row)
+    {
+        const int i = representative[row];
+        const int e = i / ndof, ldof = i % ndof;
+        const int parent = parents[e];
+        const bool local = local_parent(parent);
+        const int base = local ? (parent - first_parent) * ndof : remote_offset.at(parent);
+        const auto &block = local_prolongation(ChildIndex(fine_graph.GetElementCell(e)));
+        for (int j = 0; j < ndof; ++j)
+        {
+            const real_t weight = block(ldof, j);
+            if (weight == 0.0) { continue; }
+            J.Append(local ? coarse_graph.GlobalTrueDof(base + j) : remote_columns[base + j]);
+            values.Append(weight);
+        }
+        I[row + 1] = J.Size();
+    }
+    auto P = make_unique<HypreParMatrix>(comm, nrows, fine_graph.GlobalTrueSize(),
+        coarse_graph.GlobalTrueSize(), I.GetData(), J.GetData(), values.GetData(),
+        fine_graph.TruePartition(), coarse_graph.TruePartition());
 
     // Identify the coarse essential true dofs: a coarse true dof is essential
     // if it has a nonzero contribution to any fine essential true dof.

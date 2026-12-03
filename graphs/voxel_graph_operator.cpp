@@ -19,11 +19,11 @@ VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
 
 void VoxelGraphOperator::ParallelAssemble()
 {
-    HypreParMatrix &Lambda_par = graph.GetBrokenToTrueDofMatrix();
-    MPI_Comm comm = Lambda_par.GetComm();
-    HypreParMatrix broken(comm, Lambda_par.GetGlobalNumRows(),
-                          Lambda_par.RowPart(), &A_hat);
-    A_par.reset(RAP(&broken, &Lambda_par));
+    auto lambda = graph.MakeBrokenToTrueDofMatrix();
+    MPI_Comm comm = graph.GetComm();
+    HypreParMatrix broken(comm, lambda->GetGlobalNumRows(),
+                          lambda->RowPart(), &A_hat);
+    A_par.reset(RAP(&broken, lambda.get()));
     A_par->CopyRowStarts();
     A_par->CopyColStarts();
 }
@@ -39,7 +39,7 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
     const int ne = graph.Size();
     const int nbdofs = dofs_per_elem * ne;
 
-    MPI_Comm comm = graph.GetBrokenToTrueDofMatrix().GetComm();
+    MPI_Comm comm = graph.GetComm();
     int nranks;
     MPI_Comm_size(comm, &nranks);
 

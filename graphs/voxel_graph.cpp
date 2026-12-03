@@ -113,37 +113,7 @@ Array<HYPRE_BigInt> HyprePartitioning(const vector<int> &offsets, int rank)
    return partitioning;
 }
 
-// Returns the boolean parallel matrix whose local row i has a single 1 in
-// global column cols[i]. Rows and columns are partitioned by row_offsets and
-// col_offsets from GlobalOffsets.
-unique_ptr<HypreParMatrix> BooleanParMatrix(MPI_Comm comm,
-                                            const vector<int> &row_offsets,
-                                            const vector<int> &col_offsets,
-                                            const vector<int> &cols)
-{
-   int rank;
-   MPI_Comm_rank(comm, &rank);
-   const int nranks = row_offsets.size() - 1;
-   const int nrows = cols.size();
 
-   Array<int> I(nrows + 1);
-   Array<HYPRE_BigInt> J(nrows);
-   Vector data(nrows);
-   for (int i = 0; i < nrows; ++i)
-   {
-      I[i] = i;
-      J[i] = cols[i];
-   }
-   I[nrows] = nrows;
-   data = 1.0;
-
-   const Array<HYPRE_BigInt> rows = HyprePartitioning(row_offsets, rank);
-   const Array<HYPRE_BigInt> col_part = HyprePartitioning(col_offsets, rank);
-   return make_unique<HypreParMatrix>(comm, nrows, row_offsets[nranks],
-                                      col_offsets[nranks], I.GetData(),
-                                      J.GetData(), data.GetData(),
-                                      rows.GetData(), col_part.GetData());
-}
 }
 
 VoxelGraph::VoxelGraph(const ParFiniteElementSpace &pfes,
@@ -168,8 +138,12 @@ VoxelGraph::VoxelGraph(const ParFiniteElementSpace &pfes,
    broken_to_local_dof.resize(element_to_dof.Size_of_connections());
    std::copy_n(element_to_dof.GetJ(), broken_to_local_dof.size(),
                broken_to_local_dof.begin());
-   dof_truedof = pfes.Dof_TrueDof_Matrix();
-   CreateBrokenToTrueDofMatrix();
+   num_true_dofs = pfes.GetTrueVSize();
+   global_true_dofs = pfes.GlobalTrueVSize();
+   true_partition.SetSize(HYPRE_AssumedPartitionCheck() ? 2 : element_offsets.size());
+   copy_n(pfes.GetTrueDofOffsets(), true_partition.Size(), true_partition.GetData());
+   local_to_true.resize(num_local_dofs);
+   for (int i = 0; i < num_local_dofs; ++i) { local_to_true[i] = pfes.GetGlobalTDofNumber(i); }
 }
 
 int VoxelGraph::ElementRank(int global_e) const
@@ -451,8 +425,7 @@ VoxelGraph::VoxelGraph(MPI_Comm comm_, vector<int> element_offsets_,
     off_rank_neighbors.Swap(off_rank_neighbors_);
     CreateReferenceDofMap();
     CreateBrokenToLocalDofMap();
-    CreateDofTrueDofMatrix();
-    CreateBrokenToTrueDofMatrix();
+    NumberTrueDofs();
 }
 
 void VoxelGraph::CreateReferenceDofMap()
@@ -519,7 +492,7 @@ void VoxelGraph::CreateBrokenToLocalDofMap()
     }
 }
 
-void VoxelGraph::CreateDofTrueDofMatrix()
+void VoxelGraph::NumberTrueDofs()
 {
     const int nranks = element_offsets.size() - 1;
     const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
@@ -590,16 +563,16 @@ void VoxelGraph::CreateDofTrueDofMatrix()
     //    that true dof.
     auto owned = [&](int dof) { return label[dof] == dof_offsets[rank] + dof; };
 
-    vector<int> dof_to_truedof(ndofs, -1);
+    local_to_true.resize(ndofs);
     int ntruedofs = 0;
     for (int dof = 0; dof < ndofs; ++dof)
     {
-        if (owned(dof)) { dof_to_truedof[dof] = ntruedofs++; }
+        if (owned(dof)) { local_to_true[dof] = ntruedofs++; }
     }
     const vector<int> truedof_offsets = GlobalOffsets(comm, ntruedofs);
     for (int dof = 0; dof < ndofs; ++dof)
     {
-        if (owned(dof)) { dof_to_truedof[dof] += truedof_offsets[rank]; }
+        if (owned(dof)) { local_to_true[dof] += truedof_offsets[rank]; }
     }
 
     // Ask the rank holding the smallest label of each remaining dof for its
@@ -618,7 +591,7 @@ void VoxelGraph::CreateDofTrueDofMatrix()
     const vector<int> recv_queries = Exchange(comm, queries, query_counts);
 
     // Sends [true dof]
-    vector<vector<int>> answers(nranks);
+    vector<vector<HYPRE_BigInt>> answers(nranks);
     {
         int pos = 0;
         for (int src = 0; src < nranks; ++src)
@@ -626,12 +599,12 @@ void VoxelGraph::CreateDofTrueDofMatrix()
             for (int k = 0; k < query_counts[src]; ++k, ++pos)
             {
                 const int dof = recv_queries[pos] - dof_offsets[rank];
-                answers[src].push_back(dof_to_truedof[dof]);
+                answers[src].push_back(local_to_true[dof]);
             }
         }
     }
     vector<int> answer_counts;
-    const vector<int> recv_answers = Exchange(comm, answers, answer_counts);
+    const auto recv_answers = Exchange(comm, answers, answer_counts);
 
     vector<int> next_answer(nranks, 0);
     for (int r = 1; r < nranks; ++r)
@@ -643,36 +616,34 @@ void VoxelGraph::CreateDofTrueDofMatrix()
         if (!owned(dof))
         {
             const int r = OffsetRank(dof_offsets, label[dof]);
-            dof_to_truedof[dof] = recv_answers[next_answer[r]++];
+            local_to_true[dof] = recv_answers[next_answer[r]++];
         }
     }
 
-    owned_dof_truedof = BooleanParMatrix(comm, dof_offsets, truedof_offsets,
-                                         dof_to_truedof);
-    dof_truedof = owned_dof_truedof.get();
+    num_true_dofs = ntruedofs;
+    global_true_dofs = truedof_offsets.back();
+    true_partition = HyprePartitioning(truedof_offsets, rank);
 }
 
-void VoxelGraph::CreateBrokenToTrueDofMatrix()
+unique_ptr<HypreParMatrix> VoxelGraph::MakeBrokenToTrueDofMatrix() const
 {
-    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
-    const int nbdofs = Size() * dofs_per_elem;
-
-    // Broken dofs are numbered globally element by element, and local dofs
-    // rank by rank (as in GetDofTrueDofMatrix).
-    vector<int> broken_offsets(element_offsets);
-    for (int &offset : broken_offsets) { offset *= dofs_per_elem; }
-    const vector<int> local_offsets = GlobalOffsets(comm, num_local_dofs);
-
-    vector<int> broken_to_global_local_dof(nbdofs);
-    for (int bdof = 0; bdof < nbdofs; ++bdof)
+    const int ndof = reference_fes.GetFE(0)->GetDof();
+    const int n = Size() * ndof;
+    auto rows = HyprePartitioning(element_offsets, rank);
+    for (auto &offset : rows) { offset *= ndof; }
+    Array<int> I(n + 1);
+    Array<HYPRE_BigInt> J(n);
+    Vector ones(n);
+    ones = 1.0;
+    for (int i = 0; i < n; ++i)
     {
-        broken_to_global_local_dof[bdof] =
-            local_offsets[rank] + broken_to_local_dof[bdof];
+        I[i] = i;
+        J[i] = GlobalTrueDof(i);
     }
-    const unique_ptr<HypreParMatrix> broken_to_local = BooleanParMatrix(
-        comm, broken_offsets, local_offsets, broken_to_global_local_dof);
-
-    broken_to_truedof.reset(ParMult(broken_to_local.get(), dof_truedof, true));
+    I[n] = n;
+    return make_unique<HypreParMatrix>(comm, n, HYPRE_BigInt(GlobalNE()) * ndof,
+                                       GlobalTrueSize(), I.GetData(), J.GetData(),
+                                       ones.GetData(), rows.GetData(), TruePartition());
 }
 
 int VoxelGraph::GetNeighborDof(const CellIndex &e_cell, int e_dof,

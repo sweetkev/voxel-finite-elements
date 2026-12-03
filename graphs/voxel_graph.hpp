@@ -56,28 +56,23 @@ public:
         return off_rank_neighbors;
     }
 
-    // Number of local dofs: the dofs on this rank after identifying the broken
-    // dofs shared by neighboring local elements. A dof shared with an element
-    // on another rank has a local copy on each rank, and GetDofTrueDofMatrix
-    // maps the copies to one global true dof.
-    int NumLocalDofs() const { return num_local_dofs; }
+    MPI_Comm GetComm() const { return comm; }
 
-    // Maps each broken dof to its local dof.
-    const vector<int> &GetBrokenToLocalDofMap() const
+    // True dofs have one contiguous range per rank.
+    const HYPRE_BigInt *TruePartition() const { return true_partition.GetData(); }
+    HYPRE_BigInt FirstTrueDof() const
     {
-        return broken_to_local_dof;
+        return true_partition[HYPRE_AssumedPartitionCheck() ? 0 : rank];
+    }
+    int TrueSize() const { return num_true_dofs; }
+    HYPRE_BigInt GlobalTrueSize() const { return global_true_dofs; }
+    HYPRE_BigInt GlobalTrueDof(int broken_dof) const
+    {
+        return local_to_true[broken_to_local_dof[broken_dof]];
     }
 
-    // Boolean matrix mapping global true dofs to local dofs. On the finest 
-    // level it is the matrix of the ParFiniteElementSpace passed to the 
-    // constructor.
-    HypreParMatrix &GetDofTrueDofMatrix() const { return *dof_truedof; }
-
-    // Boolean matrix Lambda mapping global true dofs to broken dofs.
-    HypreParMatrix &GetBrokenToTrueDofMatrix() const
-    {
-        return *broken_to_truedof;
-    }
+    // Boolean assembly map, constructed only when assembling a coarse matrix.
+    unique_ptr<HypreParMatrix> MakeBrokenToTrueDofMatrix() const;
 
     // Global number of the coarse element containing each local element.
     const vector<int> &GetFineToCoarseElementMap() const 
@@ -111,20 +106,17 @@ private:
     // Reference FES needed to determine DoF identification
     const FiniteElementSpace &reference_fes;
 
-    // Number of local dofs (see NumLocalDofs).
+    // Number of distinct dofs on this rank.
     int num_local_dofs = 0;
 
     // Maps each broken dof index to the local dof index.
     // Size is (ne * dofs_per_element).
     vector<int> broken_to_local_dof;
 
-    // Local dof to global true dof matrix. Points to owned_dof_truedof on
-    // coarse levels and to the ParFiniteElementSpace's matrix on the finest
-    // level.
-    HypreParMatrix *dof_truedof = nullptr;
-    unique_ptr<HypreParMatrix> owned_dof_truedof;
-
-    unique_ptr<HypreParMatrix> broken_to_truedof;
+    vector<HYPRE_BigInt> local_to_true;
+    Array<HYPRE_BigInt> true_partition;
+    HYPRE_BigInt global_true_dofs;
+    int num_true_dofs;
 
     // Matrix whose (i,j) entry denotes the local dof number on reference
     // element j which is identified with the local dof i on
@@ -148,7 +140,7 @@ private:
     // builds broken_to_local_dof and sets num_local_dofs.
     void CreateBrokenToLocalDofMap();
 
-    // Builds owned_dof_truedof on a coarse level by identifying local dofs
+    // Numbers true dofs on a coarse level by identifying local dofs
     // with the matching dofs of neighboring elements on other ranks.
     //   1. Each local dof is labeled with a global number given by its local 
     //      number plus the number of local dofs on lower ranks.
@@ -160,11 +152,7 @@ private:
     //   3. The rank holding the local dof with that smallest label owns the
     //      true dof. Owned true dofs are numbered globally, and the other ranks
     //      ask the owners for the true dof numbers of their copies.
-    void CreateDofTrueDofMatrix();
-
-    // Builds broken_to_truedof from broken_to_local_dof and dof_truedof.
-    // Collective.
-    void CreateBrokenToTrueDofMatrix();
+    void NumberTrueDofs();
 
     // Returns the local dof number on neighbor element that corresponds
     // to the local dof number e_dof on element e. If the dof is not shared
