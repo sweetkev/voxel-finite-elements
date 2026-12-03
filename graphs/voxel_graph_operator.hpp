@@ -6,9 +6,9 @@
 class VoxelGraphOperator
 {
 public:
-    // Constructor for finest level using the bilinear form a. The finest 
-    // parallel operator is MFEM's assembled matrix.
-    VoxelGraphOperator(FiniteElementSpace &reference_fes_, VoxelGraph &graph_, real_t h_, BilinearForm &a);
+    // The fine operator supplies the common voxel matrix for coarsening.
+    VoxelGraphOperator(FiniteElementSpace &reference_fes_, VoxelGraph &graph_,
+                       const DenseMatrix &element_matrix);
 
     // Constructor for coarser levels which uses the finer operator. graph_ is
     // the coarsening of fine_operator's graph, and local_prolongation(k) is
@@ -30,8 +30,6 @@ public:
     VoxelGraph &GetGraph() { return graph; }
 
 private:
-    real_t h;
-
     DenseMatrix A_ref;
     FiniteElementSpace &reference_fes;
 
@@ -42,10 +40,6 @@ private:
     unique_ptr<HypreParMatrix> A_par;
 
     VoxelGraph &graph;
-
-    // Builds the matrix A_ref representing the stiffness matrix over the
-    // reference element.
-    void BuildARef(BilinearForm &a);
 
     // Builds hat{A}, the block diagonal matrix with a copy of A_ref for each
     // local element.

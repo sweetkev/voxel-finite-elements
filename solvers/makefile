@@ -18,6 +18,7 @@ MESH_SRCS := \
 	meshing/voxel_image.cpp
 
 GRAPH_SRCS := \
+	graphs/voxel_operator.cpp \
 	graphs/voxel_graph.cpp \
 	graphs/voxel_graph_operator.cpp \
 	graphs/voxel_graph_hierarchy.cpp \

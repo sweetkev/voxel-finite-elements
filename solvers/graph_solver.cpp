@@ -2,6 +2,7 @@
 #include "voxel_image.hpp"
 #include "voxel_graph.hpp"
 #include "voxel_graph_operator.hpp"
+#include "voxel_operator.hpp"
 #include "voxel_graph_hierarchy.hpp"
 #include "cell_ownership.hpp"
 
@@ -76,9 +77,11 @@ int main(int argc, char *argv[])
     }
 
     ParBilinearForm a(&pfes);
-    a.AddDomainIntegrator(new DiffusionIntegrator);
-    a.AddDomainIntegrator(new MassIntegrator);
-    a.Assemble();
+    // On affine voxels both integrands have degree at most 2*order per axis.
+    const auto &rule = IntRules.Get(pmesh.GetTypicalElementGeometry(), 2 * order);
+    a.AddDomainIntegrator(new DiffusionIntegrator(&rule));
+    a.AddDomainIntegrator(new MassIntegrator(&rule));
+    VoxelOperator voxel_op(a);
 
     ParGridFunction x(&pfes);
     x = 0.0;
@@ -88,9 +91,10 @@ int main(int argc, char *argv[])
     b.AddDomainIntegrator(new DomainLFIntegrator(one));
     b.Assemble();
 
-    HypreParMatrix A;
+    Operator *system = nullptr;
     Vector X, B;
-    a.FormLinearSystem(ess_dofs, x, b, A, X, B);
+    voxel_op.FormLinearSystem(ess_dofs, x, b, system, X, B);
+    unique_ptr<Operator> A(system);
 
     //create reference mesh for fespace
     Mesh reference_mesh = CreateReferenceMesh(mesh.Dimension());
@@ -107,7 +111,7 @@ int main(int argc, char *argv[])
 
     VoxelGraphHierarchy graph_hierarchy(
         make_unique<VoxelGraph>(pfes, std::move(element_to_cell), reference_fes), ess_dofs,
-        nlevels, ownership, reference_fes, h, a, A);
+        nlevels, ownership, reference_fes, voxel_op.GetElementMatrix(), *A);
 
     Array<Operator*> operators(nlevels);
     Array<Solver*> smoothers(nlevels);
@@ -125,25 +129,37 @@ int main(int argc, char *argv[])
         prolongations[level] = &graph_hierarchy.GetParProlongation(level);
     }
 
+    // The Chebyshev smoother retains a reference to the fine diagonal.
+    Vector fine_diagonal(pfes.GetTrueVSize());
+    A->AssembleDiagonal(fine_diagonal);
+
     // Set operators and smoothers for each level
     for (int level = 0; level < nlevels; level++)
     {
-        HypreParMatrix *A = &graph_hierarchy.GetParOperator(level);
-        HYPRE_BigInt ndofs = A->GetGlobalNumRows();
+        operators[level] = &graph_hierarchy.GetParOperator(level);
+        const auto &graph = graph_hierarchy.GetGraph(level);
+        const HYPRE_BigInt ndofs = graph.GetDofTrueDofMatrix().GetGlobalNumCols();
         if (Mpi::Root()) { std::cout << "Level " << level << ": " << ndofs << " DOFs\n"; }
-        operators[level] = A;
 
+        if (level == nlevels - 1)
+        {
+            smoothers[level] = new OperatorChebyshevSmoother(
+                *operators[level], fine_diagonal, ess_dofs, 2, pfes.GetComm());
+            continue;
+        }
+
+        HypreParMatrix &coarse_A = graph_hierarchy.GetCoarseMatrix(level);
         if (level == 0)
         {
             // Coarsest level
-            HypreBoomerAMG *amg = new HypreBoomerAMG(*A);
+            HypreBoomerAMG *amg = new HypreBoomerAMG(coarse_A);
             amg->SetPrintLevel(0);
             smoothers[level] = amg;
         }
         else
         {
             // Finer levels: smoother
-            HypreSmoother *s = new HypreSmoother(*A, HypreSmoother::l1GS);
+            HypreSmoother *s = new HypreSmoother(coarse_A, HypreSmoother::l1GS);
             s->SetOperatorSymmetry(true);
             smoothers[level] = s;
         }
@@ -162,7 +178,7 @@ int main(int argc, char *argv[])
     cg.SetPreconditioner(mg);
     cg.Mult(B, X);
 
-    a.RecoverFEMSolution(X,b,x);
+    voxel_op.RecoverFEMSolution(X,b,x);
     x.SaveAsOne("sol.gf");
     pmesh.SaveAsOne("mesh.mesh");
 }

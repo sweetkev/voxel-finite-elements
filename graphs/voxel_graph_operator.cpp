@@ -4,11 +4,8 @@
 #include "cell_ownership.hpp"
 
 VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
-                                         VoxelGraph &graph_, real_t h_, BilinearForm &a)
-    : h(h_), reference_fes(reference_fes_), graph(graph_)
-{
-    BuildARef(a);
-}
+                                       VoxelGraph &graph_, const DenseMatrix &element_matrix)
+    : A_ref(element_matrix), reference_fes(reference_fes_), graph(graph_) { }
 
 VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
                                        VoxelGraph &graph_,
@@ -40,27 +37,6 @@ void VoxelGraphOperator::ParallelAssemble()
                                             broken_offsets.GetData(), &A_hat);
 
     A_par.reset(RAP(A_hat_par.get(), &Lambda_par));
-}
-
-void VoxelGraphOperator::BuildARef(BilinearForm &a)
-{
-    Array<BilinearFormIntegrator*> domain_integs = *a.GetDBFI();
-
-    IsoparametricTransformation T;
-    T.SetIdentityTransformation(reference_fes.GetMesh()->GetTypicalElementGeometry());
-
-    auto &PM = T.GetPointMat();
-    PM *= h;
-
-    A_ref.SetSize(reference_fes.GetFE(0)->GetDof(), reference_fes.GetFE(0)->GetDof());
-    A_ref = 0.0;
-
-    for (BilinearFormIntegrator *integ : domain_integs)
-    {
-        DenseMatrix A_temp;
-        integ->AssembleElementMatrix(*reference_fes.GetTypicalFE(), T, A_temp);
-        A_ref += A_temp;
-    }
 }
 
 SparseMatrix &VoxelGraphOperator::GetAHat()
