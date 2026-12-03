@@ -9,6 +9,37 @@ using namespace std;
 
 namespace
 {
+// Negative root entries store the component size.
+class DisjointSets
+{
+   vector<int> parent;
+public:
+   explicit DisjointSets(int size) : parent(size, -1) { }
+
+   int Root(int i)
+   {
+      int root = i;
+      while (parent[root] >= 0) { root = parent[root]; }
+      while (i != root)
+      {
+         const int next = parent[i];
+         parent[i] = root;
+         i = next;
+      }
+      return root;
+   }
+
+   void Join(int i, int j)
+   {
+      i = Root(i);
+      j = Root(j);
+      if (i == j) { return; }
+      if (parent[i] > parent[j]) { swap(i, j); }
+      parent[i] += parent[j];
+      parent[j] = i;
+   }
+};
+
 /** Removes diagonal entries (representing self-connections) from graph */
 Table RemoveSelfConnections(Table &graph)
 {
@@ -227,221 +258,130 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
    const int fine_level = coarse_level + 1;
    const int ne = graph.Size();
 
-   // Send every fine element to the owner of its coarse grid cell as
-   // [global element, i, j, k, n, neighbor_1, ..., neighbor_n], with its
-   // fine grid cell (i, j, k) and its neighbors in global numbering.
+   const int first = element_offsets[rank];
+   struct Child
+   {
+      int global;
+      CellIndex cell; // parent grid cell
+      int record;     // offset of a received row, or -1 for local children
+   };
+   vector<Child> children;
+   vector<int> local_index(ne, -1);
    vector<vector<int>> to_owner(nranks);
+   auto local_neighbors = [&](int e, auto visit)
+   {
+      for (int k = 0; k < graph.RowSize(e); ++k)
+      {
+         visit(first + graph.GetRow(e)[k]);
+      }
+      for (int k = 0; k < off_rank_neighbors.RowSize(e); ++k)
+      {
+         visit(off_rank_neighbors.GetRow(e)[k]);
+      }
+   };
    for (int e = 0; e < ne; ++e)
    {
-      const CellIndex &fine_cell = element_to_cell[e];
-      const CellIndex coarse_cell =
-         AncestorCell(fine_cell, fine_level, coarse_level);
-      vector<int> &buf = to_owner[ownership.GetOwner(coarse_level, coarse_cell)];
-      const int *row = graph.GetRow(e);
-      const int nlocal = graph.RowSize(e);
-      const int *off_rank_row = off_rank_neighbors.GetRow(e);
-      const int noff_rank = off_rank_neighbors.RowSize(e);
-      buf.insert(buf.end(), {GlobalElementNumber(e), fine_cell[0],
-                             fine_cell[1], fine_cell[2], nlocal + noff_rank});
-      for (int k = 0; k < nlocal; ++k)
+      const CellIndex cell = AncestorCell(element_to_cell[e], fine_level, coarse_level);
+      const int owner = ownership.GetOwner(coarse_level, cell);
+      if (owner == rank)
       {
-         buf.push_back(GlobalElementNumber(row[k]));
+         local_index[e] = children.size();
+         children.push_back({first + e, cell, -1});
       }
-      buf.insert(buf.end(), off_rank_row, off_rank_row + noff_rank);
+      else
+      {
+         auto &buf = to_owner[owner];
+         buf.insert(buf.end(), {first + e, cell[0], cell[1], cell[2],
+                                graph.RowSize(e) + off_rank_neighbors.RowSize(e)});
+         local_neighbors(e, [&](int neighbor) { buf.push_back(neighbor); });
+      }
    }
    vector<int> recv_counts;
    const vector<int> recv = Exchange(comm, to_owner, recv_counts);
    to_owner.clear();
-
-   // The fine elements received by this owner are numbered 0, ..., nfine - 1
-   // in the order received. They form the owned fine graph, whose rows are
-   // the owned fine elements and whose columns are the owned fine elements
-   // followed by "ghost" neighbors: fine elements in cells of other owners,
-   // numbered nfine, nfine + 1, ...
-   vector<int> fine_global;           
-   vector<CellIndex> fine_cells;
-   unordered_map<int, int> fine_index; // global number -> owned fine element
-   for (size_t pos = 0; pos < recv.size(); pos += 5 + recv[pos + 4])
+   unordered_map<int, int> incoming;
+   for (int pos = 0; pos < (int)recv.size(); pos += 5 + recv[pos + 4])
    {
-      fine_index[recv[pos]] = fine_global.size();
-      fine_global.push_back(recv[pos]);
-      fine_cells.emplace_back(recv[pos + 1], recv[pos + 2], recv[pos + 3]);
+      incoming.emplace(recv[pos], children.size());
+      children.push_back({recv[pos], CellIndex(recv[pos+1], recv[pos+2], recv[pos+3]), pos});
    }
-   const int nfine = fine_global.size();
-
-   vector<int> ghost_global; // global number of each ghost neighbor
-   Array<Connection> fine_edges;
-   for (size_t pos = 0, i = 0; pos < recv.size(); pos += 5 + recv[pos + 4], ++i)
+   auto neighbors = [&](const Child &child, auto visit)
    {
-      for (int k = 0; k < recv[pos + 4]; ++k)
+      if (child.record < 0) { local_neighbors(child.global - first, visit); }
+      else
       {
-         const int neighbor = recv[pos + 5 + k];
-         auto it = fine_index.find(neighbor);
-         if (it == fine_index.end())
-         {
-            it = fine_index.emplace(neighbor, nfine + ghost_global.size()).first;
-            ghost_global.push_back(neighbor);
-         }
-         fine_edges.Append(Connection(i, it->second));
+         const int pos = child.record;
+         for (int k = 0; k < recv[pos + 4]; ++k) { visit(recv[pos + 5 + k]); }
       }
-   }
-   fine_edges.Sort();
-   const Table fine_graph(nfine, fine_edges);
-   const int nghost = ghost_global.size();
+   };
+   auto is_local = [&](int global) { return global >= first && global < first + ne; };
+   auto child_index = [&](int global)
+   {
+      if (is_local(global)) { return local_index[global - first]; }
+      const auto it = incoming.find(global);
+      return it == incoming.end() ? -1 : it->second;
+   };
 
-   // Initialize coarse graph maps
-   vector<CellIndex> coarse_grid_cells;
+   DisjointSets components(children.size());
+   unordered_map<int, int> ghost_coarse;
+   for (int i = 0; i < (int)children.size(); ++i)
+   {
+      neighbors(children[i], [&](int global)
+      {
+         const int j = child_index(global);
+         if (j >= 0 && j < i && children[i].cell == children[j].cell)
+         {
+            components.Join(i, j);
+         }
+         if (j < 0 && !is_local(global)) { ghost_coarse.emplace(global, -1); }
+      });
+   }
+
+   vector<CellIndex> coarse_grid_cells, coarse_element_to_cell;
    unordered_map<CellIndex, vector<int>> coarse_cell_to_elements;
-   vector<CellIndex> coarse_element_to_cell;
-
-   // Initialize maps between coarse grid cells and owned fine elements
-   vector<CellIndex> fine_element_to_coarse_cell(nfine);
-   unordered_map<CellIndex, vector<int>> coarse_cell_to_fine_elements;
-
-   // Find coarse grid cells
-   for (int fine_element = 0; fine_element < nfine; ++fine_element)
+   vector<int> root_parent(children.size(), -1), fine_to_coarse(children.size());
+   for (int i = 0; i < (int)children.size(); ++i)
    {
-      const CellIndex coarse_cell =
-         AncestorCell(fine_cells[fine_element], fine_level, coarse_level);
-
-      // Only add each coarse grid cell to list once
-      vector<int> &coarse_cell_fine_elements =
-         coarse_cell_to_fine_elements[coarse_cell];
-      if (coarse_cell_fine_elements.empty())
+      int &parent = root_parent[components.Root(i)];
+      if (parent < 0)
       {
-         coarse_grid_cells.push_back(coarse_cell);
+         parent = coarse_element_to_cell.size();
+         const CellIndex &cell = children[i].cell;
+         coarse_element_to_cell.push_back(cell);
+         auto &elements = coarse_cell_to_elements[cell];
+         if (elements.empty()) { coarse_grid_cells.push_back(cell); }
+         elements.push_back(parent);
       }
-
-      // Create maps between the coarse grid cells and fine elements
-      fine_element_to_coarse_cell[fine_element] = coarse_cell;
-      coarse_cell_fine_elements.push_back(fine_element);
+      fine_to_coarse[i] = parent;
    }
-
-   // Label each owned fine element with its associated coarse element and
-   // create the maps between coarse grid cells and coarse elements. This is
-   // done by finding the connected components of the fine graph over each
-   // coarse grid cell. Each connected component receives a distinct label.
-   vector<int> fine_to_coarse(nfine); // local coarse numbering
-   int coarse_element_counter = 0;
-   for (const CellIndex &coarse_cell : coarse_grid_cells)
-   {
-      const vector<int> &fine_elements = coarse_cell_to_fine_elements[coarse_cell];
-      const int fine_ne = fine_elements.size();
-      vector<set<int>> connected_components(fine_ne);
-      unordered_map<int, int> fine_element_component_index(fine_ne);
-
-      auto merge = [&](int i, int j)
-      {
-         const int ci = fine_element_component_index[i];
-         const int cj = fine_element_component_index[j];
-         if (ci == cj) { return; }
-         for (int member : connected_components[cj])
-         {
-            fine_element_component_index[member] = ci;
-         }
-         connected_components[ci].merge(connected_components[cj]);
-         connected_components[cj].clear();
-      };
-
-      // Initialize each element with its own label
-      for (int i = 0; i < fine_ne; ++i)
-      {
-         connected_components[i].emplace(fine_elements[i]);
-         fine_element_component_index[fine_elements[i]] = i;
-      }
-
-      // Merge connected elements on coarse grid cell. Ghost neighbors lie in
-      // other owners' cells, so they are never in this cell.
-      Array<int> row;
-      for (int fine_element : fine_elements)
-      {
-         fine_graph.GetRow(fine_element, row);
-         for (int neighbor_fine_element : row)
-         {
-            if (neighbor_fine_element >= nfine ||
-                fine_element_to_coarse_cell[neighbor_fine_element] != coarse_cell)
-            {
-               continue;
-            }
-            merge(fine_element, neighbor_fine_element);
-         }
-      }
-
-      // Keep only the connected components which are nonempty
-      vector<int> nonempty_component_index(fine_ne);
-      int nonempty_component_counter = 0;
-      for (int i = 0; i < fine_ne; ++i)
-      {
-         if (!connected_components[i].empty())
-         {
-            nonempty_component_index[i] = nonempty_component_counter;
-            coarse_cell_to_elements[coarse_cell].push_back(
-               coarse_element_counter + nonempty_component_counter);
-            ++nonempty_component_counter;
-         }
-         else
-         {
-            nonempty_component_index[i] = -1;
-         }
-      }
-
-      // Label graph nodes by their connected component
-      for (int fine_element : fine_elements)
-      {
-         fine_to_coarse[fine_element] = coarse_element_counter +
-            nonempty_component_index[fine_element_component_index[fine_element]];
-      }
-
-      coarse_element_counter += nonempty_component_counter;
-   }
-   const int coarse_ne = coarse_element_counter;
-
-   // Create map between coarse elements and their grid cells
-   coarse_element_to_cell.resize(coarse_ne);
-   for (const CellIndex &coarse_cell : coarse_grid_cells)
-   {
-      for (int coarse_element : coarse_cell_to_elements[coarse_cell])
-      {
-         coarse_element_to_cell[coarse_element] = coarse_cell;
-      }
-   }
-
-   // Create map between coarse elements and (global) fine elements
-   coarse_to_fine_elements_map.assign(coarse_ne, {});
-   for (int fine_element = 0; fine_element < nfine; ++fine_element)
-   {
-      coarse_to_fine_elements_map[fine_to_coarse[fine_element]].insert(
-         fine_global[fine_element]);
-   }
-
-   // Global numbering of the coarse elements
+   const int coarse_ne = coarse_element_to_cell.size();
    vector<int> coarse_offsets = GlobalOffsets(comm, coarse_ne);
    const int coarse_offset = coarse_offsets[rank];
-
-   // Tell the rank holding each fine element its global coarse element as
-   // [global fine element, global coarse element].
    vector<vector<int>> assignments(nranks);
-   for (int fine_element = 0; fine_element < nfine; ++fine_element)
+   fine_to_coarse_element_map.assign(ne, -1);
+   coarse_to_fine_elements_map.assign(coarse_ne, {});
+   for (int i = 0; i < (int)children.size(); ++i)
    {
-      const int global_e = fine_global[fine_element];
-      vector<int> &buf = assignments[ElementRank(global_e)];
-      buf.insert(buf.end(),
-                 {global_e, coarse_offset + fine_to_coarse[fine_element]});
+      const int global = children[i].global;
+      const int parent = coarse_offset + fine_to_coarse[i];
+      coarse_to_fine_elements_map[fine_to_coarse[i]].insert(global);
+      if (is_local(global)) { fine_to_coarse_element_map[global - first] = parent; }
+      else
+      {
+         auto &buf = assignments[ElementRank(global)];
+         buf.insert(buf.end(), {global, parent});
+      }
    }
    const vector<int> recv_assignments = Exchange(comm, assignments, recv_counts);
-   assignments.clear();
-
-   fine_to_coarse_element_map.assign(ne, -1);
    for (size_t pos = 0; pos < recv_assignments.size(); pos += 2)
    {
-      fine_to_coarse_element_map[recv_assignments[pos] - element_offsets[rank]] =
-         recv_assignments[pos + 1];
+      fine_to_coarse_element_map[recv_assignments[pos] - first] = recv_assignments[pos + 1];
    }
 
    // Ask the ranks holding the ghost neighbors for their global coarse
    // elements. Replies come back in the order of the queries.
    vector<vector<int>> queries(nranks);
-   for (int neighbor : ghost_global)
+   for (const auto &[neighbor, parent] : ghost_coarse)
    {
       queries[ElementRank(neighbor)].push_back(neighbor);
    }
@@ -459,7 +399,6 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
    const vector<int> recv_answers = Exchange(comm, answers, recv_counts);
    answers.clear();
 
-   unordered_map<int, int> ghost_coarse; // global ghost -> global coarse
    for (int src = 0, pos = 0; src < nranks; ++src)
    {
       for (int neighbor : queries[src])
@@ -469,71 +408,37 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
    }
    queries.clear();
 
-   // Build coarse graph according to coarse element labeling. Columns of the
-   // coarse graph are the owned coarse elements followed by the distinct
-   // coarse elements of the ghost neighbors, which live on other ranks.
-   vector<int> off_rank_coarse;                 // column - coarse_ne -> global
-   unordered_map<int, int> off_rank_coarse_col; // global -> column
-   Table P(nfine + nghost, 1);
-   for (int fine_element = 0; fine_element < nfine; ++fine_element)
-   {
-      P.GetRow(fine_element)[0] = fine_to_coarse[fine_element];
-   }
-   for (int g = 0; g < nghost; ++g)
-   {
-      const int coarse_global = ghost_coarse.at(ghost_global[g]);
-      auto it = off_rank_coarse_col.find(coarse_global);
-      if (it == off_rank_coarse_col.end())
-      {
-         it = off_rank_coarse_col.emplace(coarse_global,
-                                          coarse_ne + off_rank_coarse.size())
-                                 .first;
-         off_rank_coarse.push_back(coarse_global);
-      }
-      P.GetRow(nfine + g)[0] = it->second;
-   }
-
-   // Pt only needs the owned rows of P, which map to owned coarse elements.
-   Table P_owned(nfine, 1);
-   for (int fine_element = 0; fine_element < nfine; ++fine_element)
-   {
-      P_owned.GetRow(fine_element)[0] = fine_to_coarse[fine_element];
-   }
-   Table Pt;
-   Transpose(P_owned, Pt, coarse_ne);
-
-   // Build coarse graph as G_coarse = P^T * G_fine * P
-   Table coarse_graph_temp1;
-   Table coarse_graph_temp2;
-
-   Mult(Pt, fine_graph, coarse_graph_temp1);
-   Mult(coarse_graph_temp1, P, coarse_graph_temp2);
-
-   // Remove self-adjacencies
-   const Table coarse_graph_full = RemoveSelfConnections(coarse_graph_temp2);
-
-   // Split the columns into local edges and off-rank neighbors (global
-   // numbering).
+   // Traverse the children of one parent at a time, keeping only distinct
+   // coarse neighbors in each adjacency row.
    Array<Connection> local_edges, off_rank_edges;
-   Array<int> row;
-   for (int coarse_e = 0; coarse_e < coarse_ne; ++coarse_e)
+   vector<int> row;
+   for (int parent = 0; parent < coarse_ne; ++parent)
    {
-      coarse_graph_full.GetRow(coarse_e, row);
-      for (int col : row)
+      row.clear();
+      for (int child : coarse_to_fine_elements_map[parent])
       {
-         if (col < coarse_ne)
+         neighbors(children[child_index(child)], [&](int global)
          {
-            local_edges.Append(Connection(coarse_e, col));
-         }
-         else
-         {
-            off_rank_edges.Append(Connection(coarse_e,
-                                             off_rank_coarse[col - coarse_ne]));
-         }
+            int other;
+            if (is_local(global)) { other = fine_to_coarse_element_map[global - first]; }
+            else
+            {
+               const auto it = incoming.find(global);
+               other = it == incoming.end() ? ghost_coarse.at(global)
+                                            : coarse_offset + fine_to_coarse[it->second];
+            }
+            if (other != coarse_offset + parent) { row.push_back(other); }
+         });
+      }
+      sort(row.begin(), row.end());
+      row.erase(unique(row.begin(), row.end()), row.end());
+      for (int other : row)
+      {
+         const int local = other - coarse_offset;
+         if (local >= 0 && local < coarse_ne) { local_edges.Append(Connection(parent, local)); }
+         else { off_rank_edges.Append(Connection(parent, other)); }
       }
    }
-   local_edges.Sort();
-   off_rank_edges.Sort();
 
    return VoxelGraph(comm, std::move(coarse_offsets),
                      Table(coarse_ne, local_edges),

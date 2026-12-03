@@ -29,8 +29,8 @@ public:
     // All of the coarsening work for a coarse grid cell (connected components
     // and coarse adjacency) is done on the cell's owner from ownership, and
     // the resulting coarse elements live on that rank:
-    //   1. Every fine element is sent with its neighbor list to the owner of
-    //      its coarse grid cell.
+    //   1. Only children of remotely owned cells are sent to their owners
+    //      with their neighbor lists. Local children use the graph directly.
     //   2. Each owner labels the connected components of its cells, and tells
     //      the rank holding each fine element which coarse element it joined.
     //   3. Each owner asks the ranks holding neighbors outside its cells for
