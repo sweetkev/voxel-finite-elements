@@ -36,8 +36,8 @@ also builds coarse graph adjacency and the remaining prolongation matrices.
 Component discovery, distributed numbering, and ownership exchanges use the host.
 
 On the first Galerkin level below the finest, CUDA stores one element matrix
-per occupied-child pattern and one table index per graph component. The
-level operator uses this table directly. Gauss–Seidel and the bottom solver also require an
+per occupied-child pattern and one table index per graph component. Chebyshev
+uses this table directly. Gauss–Seidel and the bottom solver also require an
 assembled matrix. To build the next level, the GPU projects each distinct
 pattern at each child position once. Deeper levels project dense element
 blocks on the GPU. Each rank sums contributions to a remote parent before
@@ -49,3 +49,13 @@ For a four-part mesh on a Slurm GPU node, bind one visible GPU per rank:
 ```sh
 srun -N 1 -n 4 --gpus-per-task=1 ./graph_solver -pm mesh -p e -n -d cuda -t
 ```
+
+The graph solver uses degree-2 diagonally scaled Chebyshev smoothing on every
+noncoarsest level and BoomerAMG on the assembled bottom grid. Select the
+polynomial with `--chebyshev-kind first` (default) or `--chebyshev-kind fourth`.
+For each level's power-method estimate ρ of the largest eigenvalue of the
+Jacobi-scaled operator, the first-kind interval is [0.3ρ, 1.2ρ] and the
+fourth-kind interval is [0, 1.2ρ]. To use ℓ₁
+Gauss–Seidel on just the level immediately below the finest, pass
+`--first-coarse-smoother l1gs`. For timing comparisons across smoothers,
+`--true-rtol 1e-10` stops CG at a recomputed relative Euclidean residual.

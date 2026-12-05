@@ -19,6 +19,28 @@ static real_t RelativeResidual(const Operator &A, const Vector &b, const Vector 
     return sqrt(InnerProduct(comm, r, r) / (b2 > 0 ? b2 : 1));
 }
 
+class TrueResidualController : public IterativeSolverController
+{
+    const Operator &A;
+    const Vector &b;
+    MPI_Comm comm;
+    real_t tolerance, threshold;
+    bool check = false;
+public:
+    TrueResidualController(const Operator &A_, const Vector &b_, MPI_Comm comm_, real_t tol)
+        : A(A_), b(b_), comm(comm_), tolerance(tol),
+          threshold(tol * tol * InnerProduct(comm, b, b)) { }
+    void MonitorResidual(int, real_t, const Vector &r, bool final) override
+    {
+        check = !final && InnerProduct(comm, r, r) <= threshold;
+    }
+    void MonitorSolution(int, real_t, const Vector &x, bool) override
+    {
+        if (check) { converged = RelativeResidual(A, b, x, comm) <= tolerance; }
+    }
+    bool RequiresUpdatedSolution() const override { return true; }
+};
+
 ParMesh LoadParMesh(const string &prefix)
 {
     const string name = MakeParFilename(prefix + ".", Mpi::WorldRank());
@@ -39,6 +61,9 @@ int main(int argc, char *argv[])
     string problem = "poisson";
     string coarsening = "graph";
     string coarse_operator = "galerkin";
+    string first_coarse_smoother = "chebyshev";
+    string chebyshev_kind = "first";
+    real_t true_rtol = 0.0;
     bool dirichlet = true;
     bool timings = false;
     string device_config = "cpu";
@@ -51,6 +76,12 @@ int main(int argc, char *argv[])
     args.AddOption(&coarsening, "-c", "--coarsening", "Coarsening method: graph or naive.");
     args.AddOption(&coarse_operator, "-co", "--coarse-operator",
                    "Coarse operator: galerkin or rediscretized.");
+    args.AddOption(&first_coarse_smoother, "-fcs", "--first-coarse-smoother",
+                   "Smoother on the level below the finest (above the bottom): l1gs or chebyshev.");
+    args.AddOption(&chebyshev_kind, "-ck", "--chebyshev-kind",
+                   "Degree-2 Chebyshev smoother on each Chebyshev level: first or fourth kind.");
+    args.AddOption(&true_rtol, "-tr", "--true-rtol",
+                   "Stop at this relative Euclidean residual when positive.");
     args.AddOption(&nlevels, "-nl", "--nlevels", "number of multigrid levels");
     args.AddOption(&order, "-o", "--order", "polynomial order");
     args.AddOption(&problem, "-p", "--problem", "Problem: poisson (p) or elasticity (e).");
@@ -71,6 +102,12 @@ int main(int argc, char *argv[])
                 "--coarsening expects graph or naive.");
     MFEM_VERIFY(coarse_operator == "galerkin" || coarse_operator == "rediscretized",
                 "--coarse-operator expects galerkin or rediscretized.");
+    MFEM_VERIFY(first_coarse_smoother == "l1gs" || first_coarse_smoother == "chebyshev",
+                "--first-coarse-smoother expects l1gs or chebyshev.");
+    MFEM_VERIFY(chebyshev_kind == "first" || chebyshev_kind == "fourth",
+                "--chebyshev-kind expects first or fourth.");
+    const auto kind = chebyshev_kind == "fourth" ? ChebyshevKind::Fourth : ChebyshevKind::First;
+    MFEM_VERIFY(true_rtol >= 0, "--true-rtol must be nonnegative.");
     const auto operator_method = coarse_operator == "rediscretized"
         ? CoarseOperator::Rediscretized : CoarseOperator::Galerkin;
     const auto method = coarsening == "naive" ? Coarsening::Naive : Coarsening::Graph;
@@ -181,8 +218,8 @@ int main(int argc, char *argv[])
         auto fine_graph = make_unique<VoxelGraph>(pfes, std::move(element_to_cell), reference_fes);
         report("Building multigrid graph hierarchy");
         return VoxelGraphHierarchy(std::move(fine_graph), ess_dofs, nlevels,
-                                   ownership, reference_fes, voxel_op.GetElementMatrix(), *A,
-                                   timings, method, operator_method);
+                                            ownership, reference_fes, voxel_op.GetElementMatrix(), *A, timings, method,
+                                   operator_method, first_coarse_smoother == "l1gs");
     }();
 
     report("Setting up multigrid operators and smoothers");
@@ -202,9 +239,8 @@ int main(int argc, char *argv[])
         prolongations[level] = &graph_hierarchy.GetTransferOperator(level);
     }
 
-    // The Chebyshev smoother retains a reference to the fine diagonal.
-    Vector fine_diagonal(pfes.GetTrueVSize());
-    A->AssembleDiagonal(fine_diagonal);
+    // GeneralChebyshevSmoother borrows its Jacobi preconditioner.
+    vector<unique_ptr<OperatorJacobiSmoother>> jacobi(nlevels);
 
     // Set operators and smoothers for each level
     for (int level = 0; level < nlevels; level++)
@@ -214,14 +250,25 @@ int main(int argc, char *argv[])
             : graph_hierarchy.GetGlobalCoarseSize(level);
         if (Mpi::Root()) { cout << "Level " << level << ": " << ndofs << " DOFs" << endl; }
 
-        if (level == nlevels - 1)
+        if (level < nlevels - 1 &&
+            (level == 0 || (level == nlevels - 2 && first_coarse_smoother == "l1gs")))
         {
-            smoothers[level] = new OperatorChebyshevSmoother(
-                *operators[level], fine_diagonal, ess_dofs, 2, pfes.GetComm());
+            smoothers[level] = graph_hierarchy.CreateCoarseSmoother(level).release();
             continue;
         }
-
-        smoothers[level] = graph_hierarchy.CreateCoarseSmoother(level).release();
+        auto &op = *operators[level];
+        Vector diagonal(op.Height());
+        op.AssembleDiagonal(diagonal);
+        jacobi[level] = make_unique<OperatorJacobiSmoother>(
+            diagonal, graph_hierarchy.GetEssentialTrueDofs(level));
+        ProductOperator scaled(jacobi[level].get(), &op, false, false);
+        Vector eigenvector(op.Width());
+        const real_t lambda = PowerMethod(pfes.GetComm()).EstimateLargestEigenvalue(scaled, eigenvector);
+        // MFEM's original first-kind window and Lottes's fourth-kind interval
+        // use the same padded upper estimate of rho(D^{-1} A).
+        const real_t lower = kind == ChebyshevKind::Fourth ? 0.0 : 0.3 * lambda;
+        auto coeffs = ComputeChebyshevCoefficients(2, lower, 1.2 * lambda, kind);
+        smoothers[level] = new GeneralChebyshevSmoother(op, *jacobi[level], coeffs);
     }
 
     Multigrid mg(operators, smoothers, prolongations, own_operators,
@@ -230,6 +277,13 @@ int main(int argc, char *argv[])
     //solve problem
     CGSolver cg(MPI_COMM_WORLD);
     cg.SetRelTol(1e-12);
+    unique_ptr<TrueResidualController> controller;
+    if (true_rtol > 0)
+    {
+        controller = make_unique<TrueResidualController>(*A, B, pfes.GetComm(), true_rtol);
+        cg.SetController(*controller);
+        cg.SetRelTol(0.0);
+    }
     cg.SetMaxIter(2000);
     cg.SetPrintLevel(1);
     cg.SetOperator(graph_hierarchy.GetParOperator(nlevels - 1));
