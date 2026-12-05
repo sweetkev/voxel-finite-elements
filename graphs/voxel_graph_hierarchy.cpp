@@ -1,4 +1,6 @@
 #include "voxel_graph_hierarchy.hpp"
+#include "first_coarse_operator.hpp"
+#include "galerkin_setup.hpp"
 #include "mfem.hpp"
 #include "voxel_graph.hpp"
 #include "voxel_graph_operator.hpp"
@@ -63,8 +65,10 @@ public:
             A.GetDiag(diag);
             A.GetOffd(offd, columns);
             const auto n = A.GetGlobalNumRows();
+            // GetDiag/GetOffd return temporary host views. Give the compact
+            // matrix its own CSR storage, including its device copies.
             active_matrix = make_unique<HypreParMatrix>(active, n, n, part, part,
-                                                        &diag, &offd, columns);
+                new SparseMatrix(diag), new SparseMatrix(offd), columns, true);
             active_matrix->CopyRowStarts();
             active_matrix->CopyColStarts();
         }
@@ -110,14 +114,58 @@ unique_ptr<Solver> VoxelGraphHierarchy::CreateCoarseSmoother(int level)
     return make_unique<CoarseSmoother>(GetCoarseMatrix(level), level == 0, reference_fes.GetVDim());
 }
 
-// Zeros the rows of P for the fine essential true dofs and the columns for the
-// coarse essential true dofs. Collective, because EliminateCols is.
-void EliminateProlongationEssentialDofs(HypreParMatrix &P,
-                                        const Array<int> &coarse_ess_true_dofs,
-                                        const Array<int> &fine_ess_true_dofs)
+// Propagate essential true dofs through nonzero interpolation weights before
+// eliminating constrained rows and columns. Collective on all ranks.
+static void MarkCoarseEssentialDofs(const Operator &P, Array<int> &coarse_ess_true_dofs,
+                                    const Array<int> &fine_ess_true_dofs)
 {
-    P.EliminateRows(fine_ess_true_dofs);
-    delete P.EliminateCols(coarse_ess_true_dofs);
+    // Identify the coarse essential true dofs: a coarse true dof is essential
+    // if it has a nonzero contribution to any fine essential true dof.
+    Vector fine_ess_marker(P.Height());
+    fine_ess_marker = 0.0;
+    fine_ess_marker.SetSubVector(fine_ess_true_dofs, 1.0);
+    Vector coarse_ess_weight(P.Width());
+    P.AbsMultTranspose(fine_ess_marker, coarse_ess_weight);
+    coarse_ess_true_dofs.DeleteAll();
+    const auto weights = coarse_ess_weight.HostRead();
+    for (int i = 0; i < coarse_ess_weight.Size(); ++i)
+    {
+        if (weights[i] > 1e-12) { coarse_ess_true_dofs.Append(i); }
+    }
+}
+
+Operator &VoxelGraphHierarchy::GetTransferOperator(int level)
+{
+    if (finest_transfer && level == int(prolongations.size())-1)
+    {
+        if (constrained_transfer) { return *constrained_transfer; }
+        return *finest_transfer;
+    }
+    return *prolongations[level];
+}
+
+HYPRE_BigInt VoxelGraphHierarchy::GetGlobalCoarseSize(int level) const
+{
+    if (finest_transfer && level == int(prolongations.size())-1)
+    {
+        return finest_transfer->GlobalWidth();
+    }
+    return prolongations[level]->GetGlobalNumCols();
+}
+
+HypreParMatrix &VoxelGraphHierarchy::GetParProlongation(int level)
+{
+    if (!prolongations[level])
+    {
+        auto matrix = finest_transfer->Assemble();
+        if (constrained_transfer)
+        {
+            matrix->EliminateRows(ess_true_dofs[level+1]);
+            delete matrix->EliminateCols(ess_true_dofs[level]);
+        }
+        prolongations[level] = std::move(matrix);
+    }
+    return *prolongations[level];
 }
 
 VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
@@ -126,7 +174,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                     const CellOwnership &ownership,
                     FiniteElementSpace &reference_fes_,
                     const DenseMatrix &element_matrix, Operator &fine_A_, bool timings,
-                    Coarsening coarsening, CoarseOperator operator_method)
+                    Coarsening coarsening, CoarseOperator operator_method, bool assemble_first_coarse)
                     : fine_A(fine_A_),
                       reference_fes(reference_fes_)
 {
@@ -136,9 +184,18 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
     prolongations.resize(nlevels - 1);
     coarse_matrices.resize(nlevels - 1);
     ess_true_dofs.back() = fine_ess_dofs;
-    auto fine_operator = make_unique<VoxelGraphOperator>(
-        reference_fes, *fine_graph, element_matrix);
+    int constrained = fine_ess_dofs.Size() > 0;
+    MPI_Allreduce(MPI_IN_PLACE, &constrained, 1, MPI_INT, MPI_LOR, fine_graph->GetComm());
 
+    const bool device_galerkin = Device::Allows(Backend::DEVICE_MASK) &&
+                                operator_method == CoarseOperator::Galerkin && reference_fes.GetVDim() <= 3;
+    unique_ptr<VoxelGraphOperator> fine_operator;
+    if (!device_galerkin)
+    {
+        fine_operator = make_unique<VoxelGraphOperator>(reference_fes, *fine_graph, element_matrix);
+    }
+    const FirstCoarseOperator *patterns = nullptr;
+    DenseTensor element_blocks;
     vector<double> times(timings ? 3 * (nlevels - 1) : 0);
     for (int i = nlevels - 2; i >= 0; --i)
     {
@@ -146,16 +203,61 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
         auto coarse_graph = make_unique<VoxelGraph>(coarsening == Coarsening::Naive
             ? fine_graph->CoarsenNaive(ownership, i) : fine_graph->CoarsenGraph(ownership, i));
         const double graph_end = timings ? MPI_Wtime() : 0.0;
-        prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph,
-                                              ess_true_dofs[i], ess_true_dofs[i + 1]);
-        EliminateProlongationEssentialDofs(*prolongations[i], ess_true_dofs[i],
-                                           ess_true_dofs[i + 1]);
+        const bool compact = i == nlevels-2 && reference_fes.GetVDim() > 1 &&
+                             Device::Allows(Backend::DEVICE_MASK);
+        prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph, compact);
+        if (constrained)
+        {
+            MarkCoarseEssentialDofs(GetTransferOperator(i), ess_true_dofs[i], ess_true_dofs[i+1]);
+            if (compact)
+            {
+                constrained_transfer = make_unique<RectangularConstrainedOperator>(
+                    finest_transfer.get(), ess_true_dofs[i], ess_true_dofs[i+1]);
+            }
+            else
+            {
+                prolongations[i]->EliminateRows(ess_true_dofs[i+1]);
+                delete prolongations[i]->EliminateCols(ess_true_dofs[i]);
+            }
+        }
         const double transfer_end = timings ? MPI_Wtime() : 0.0;
-        auto coarse_operator = make_unique<VoxelGraphOperator>(
-            reference_fes, *coarse_graph, *fine_operator, local_prolongation, operator_method);
-        coarse_matrices[i] = coarse_operator->TakeParMatrix();
-        coarse_matrices[i]->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE);
-        fine_operator = std::move(coarse_operator);
+        if (device_galerkin && i == nlevels - 2)
+        {
+            auto apply = make_unique<FirstCoarseOperator>(*coarse_graph, *fine_graph,
+                reference_fes.GetVDim(), element_matrix, local_prolongation);
+            if (assemble_first_coarse || i == 0)
+            {
+                coarse_matrices[i] = AssembleBlockMatrix(*coarse_graph, apply->Blocks(), &apply->ElementBlocks());
+            }
+            if (i > 0)
+            {
+                patterns = apply.get();
+                first_coarse_apply = std::move(apply);
+                if (constrained)
+                {
+                    first_coarse_apply = make_unique<ConstrainedOperator>(
+                        first_coarse_apply.release(), ess_true_dofs[i], true, Operator::DIAG_ONE);
+                }
+            }
+        }
+        else if (device_galerkin)
+        {
+            const bool from_table = i == nlevels - 3;
+            element_blocks = CoarsenElementBlocks(*coarse_graph, *fine_graph,
+                from_table ? patterns->Blocks() : element_blocks,
+                from_table ? &patterns->ElementBlocks() : nullptr, local_prolongation);
+            coarse_matrices[i] = AssembleBlockMatrix(*coarse_graph, element_blocks);
+        }
+        else
+        {
+            fine_operator = make_unique<VoxelGraphOperator>(
+                reference_fes, *coarse_graph, *fine_operator, local_prolongation, operator_method);
+            coarse_matrices[i] = fine_operator->TakeParMatrix();
+        }
+        if (constrained && coarse_matrices[i])
+        {
+            coarse_matrices[i]->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE);
+        }
         fine_graph = std::move(coarse_graph);
         if (timings)
         {
@@ -205,7 +307,7 @@ void VoxelGraphHierarchy::CreateLocalProlongation(int dim)
 
     // Create local prolongation by refining a single element.
     const CoarseFineTransformations &rtrans = element.GetRefinementTransforms();
-    const DenseTensor &pmats = rtrans.point_matrices[geom];
+    const auto &pmats = rtrans.point_matrices[geom];
     const int nmat = pmats.SizeK();
 
     const FiniteElement *fe = reference_fes.GetFE(0);
@@ -232,8 +334,7 @@ void VoxelGraphHierarchy::CreateLocalProlongation(int dim)
 }
 
 unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
-    const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph,
-    Array<int> &coarse_ess_true_dofs, const Array<int> &fine_ess_true_dofs)
+    const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph, bool compact)
 {
     const auto &parents = fine_graph.GetFineToCoarseElementMap();
     const int ndof = reference_fes.GetFE(0)->GetDof();
@@ -292,48 +393,46 @@ unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
     }
     const auto remote_columns = Exchange(comm, replies, counts);
 
-    Array<int> I(nrows + 1);
-    Array<HYPRE_BigInt> J;
-    Array<real_t> values;
-    I[0] = 0;
-    int row = 0;
-    for (int i : representative)
+    unique_ptr<HypreParMatrix> P;
+    if (Device::Allows(Backend::DEVICE_MASK))
     {
-        const int e = i / ndof, ldof = i % ndof;
-        const int parent = parents[e];
-        const bool local = local_parent(parent);
-        const int base = local ? (parent - first_parent) * ndof : remote_offset.at(parent);
-        const auto &block = local_prolongation(ChildIndex(fine_graph.GetElementCell(e)));
-        // Each component uses the same scalar interpolation stencil.
-        for (int c = 0; c < vdim; ++c)
-        {
-            for (int j = 0; j < ndof; ++j)
-            {
-                const real_t weight = block(ldof, j);
-                if (weight == 0.0) { continue; }
-                const auto column = local ? coarse_graph.GlobalTrueDof(base + j)
-                                          : remote_columns[base + j];
-                J.Append(column + c);
-                values.Append(weight);
-            }
-            I[++row] = J.Size();
-        }
+        auto transfer = make_unique<DeviceProlongation>(coarse_graph, fine_graph, ndof, vdim,
+            local_prolongation, representative, remote_offset, remote_columns, compact);
+        if (compact) { finest_transfer = std::move(transfer); }
+        else { P = transfer->Assemble(); }
     }
-    auto P = make_unique<HypreParMatrix>(comm, nrows, fine_graph.GlobalTrueSize(),
-        coarse_graph.GlobalTrueSize(), I.GetData(), J.GetData(), values.GetData(),
-        fine_graph.TruePartition(), coarse_graph.TruePartition());
-
-    // Identify the coarse essential true dofs: a coarse true dof is essential
-    // if it has a nonzero contribution to any fine essential true dof.
-    Vector fine_ess_marker(P->Height());
-    fine_ess_marker = 0.0;
-    for (int ess_dof : fine_ess_true_dofs) { fine_ess_marker[ess_dof] = 1.0; }
-    Vector coarse_ess_weight(P->Width());
-    P->AbsMultTranspose(fine_ess_marker, coarse_ess_weight);
-    coarse_ess_true_dofs.DeleteAll();
-    for (int i = 0; i < coarse_ess_weight.Size(); ++i)
+    else
     {
-        if (coarse_ess_weight[i] > 1e-12) { coarse_ess_true_dofs.Append(i); }
+        Array<int> I(nrows + 1);
+        Array<HYPRE_BigInt> J;
+        Array<real_t> values;
+        I[0] = 0;
+        int row = 0;
+        for (int i : representative)
+        {
+            const int e = i / ndof, ldof = i % ndof;
+            const int parent = parents[e];
+            const bool local = local_parent(parent);
+            const int base = local ? (parent - first_parent) * ndof : remote_offset.at(parent);
+            const auto &block = local_prolongation(ChildIndex(fine_graph.GetElementCell(e)));
+            // Each component uses the same scalar interpolation stencil.
+            for (int c = 0; c < vdim; ++c)
+            {
+                for (int j = 0; j < ndof; ++j)
+                {
+                    const real_t weight = block(ldof, j);
+                    if (weight == 0.0) { continue; }
+                    const auto column = local ? coarse_graph.GlobalTrueDof(base + j)
+                                              : remote_columns[base + j];
+                    J.Append(column + c);
+                    values.Append(weight);
+                }
+                I[++row] = J.Size();
+            }
+        }
+        P = make_unique<HypreParMatrix>(comm, nrows, fine_graph.GlobalTrueSize(),
+            coarse_graph.GlobalTrueSize(), I.GetData(), J.GetData(), values.GetData(),
+            fine_graph.TruePartition(), coarse_graph.TruePartition());
     }
 
     return P;

@@ -1,4 +1,5 @@
 #include "voxel_graph.hpp"
+#include "coarse_adjacency.hpp"
 #include "mfem.hpp"
 #include "voxel_image.hpp"
 #include <unordered_map>
@@ -378,6 +379,28 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
       }
    }
    queries.clear();
+
+   if (Device::Allows(Backend::DEVICE_MASK))
+   {
+      Array<int> codes(children.size());
+      for (int i = 0; i < codes.Size(); ++i)
+      {
+         const auto &child = children[i];
+         codes[i] = child.record < 0 ? child.global-first : -1-child.record;
+      }
+      vector<pair<int,int>> ghost_parents(ghost_coarse.begin(), ghost_coarse.end());
+      for (const auto &[global, index] : incoming)
+      {
+         ghost_parents.emplace_back(global, coarse_offset + fine_to_coarse[index]);
+      }
+      Table local, remote;
+      if (BuildDeviceAdjacency(first, coarse_offset, graph, off_rank_neighbors, parent_children,
+                               codes, fine_to_coarse_element_map, recv, ghost_parents, local, remote))
+      {
+         return VoxelGraph(comm, std::move(coarse_offsets), std::move(local), std::move(remote),
+                           std::move(coarse_element_to_cell), reference_fes);
+      }
+   }
 
    // Traverse the children of one parent at a time, keeping only distinct
    // coarse neighbors in each adjacency row.
@@ -779,4 +802,29 @@ int VoxelGraph::GetNeighborDof(const CellIndex &e_cell, int e_dof,
         neighbor_ref_element += 9 * (neighbor_cell[2] - e_cell[2] + 1);
     }
     return local_to_neighbor_dof_map(e_dof, neighbor_ref_element);
+}
+
+unique_ptr<HypreParMatrix> BuildGhostGather(const VoxelGraph &coarse,
+                                            const HYPRE_BigInt *columns, int nr)
+{
+    MPI_Comm comm = coarse.GetComm();
+    int ranks, rank;
+    MPI_Comm_size(comm, &ranks);
+    MPI_Comm_rank(comm, &rank);
+    vector<int> counts(ranks);
+    MPI_Allgather(&nr, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
+    vector<HYPRE_BigInt> offsets(ranks+1, 0);
+    for (int r = 0; r < ranks; ++r) { offsets[r+1] = offsets[r] + counts[r]; }
+    if (offsets.back() == 0) { return nullptr; }
+
+    Array<int> rows(nr+1);
+    for (int i = 0; i <= nr; ++i) { rows[i] = i; }
+    Vector ones(nr);
+    ones = 1.0;
+    const auto *partition = offsets.data() + (HYPRE_AssumedPartitionCheck() ? rank : 0);
+    auto halo = make_unique<HypreParMatrix>(comm, nr, offsets.back(), coarse.GlobalTrueSize(),
+        rows.GetData(), columns, ones.GetData(), partition, coarse.TruePartition());
+    halo->CopyRowStarts();
+    halo->CopyColStarts();
+    return halo;
 }

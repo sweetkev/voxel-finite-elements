@@ -5,7 +5,11 @@
 
 VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
                                        VoxelGraph &graph_, const DenseMatrix &element_matrix)
-    : A_ref(element_matrix), reference_fes(reference_fes_), graph(graph_) { }
+    : A_ref(element_matrix), reference_fes(reference_fes_), graph(graph_)
+{
+    // Dense Galerkin assembly reads this copy on the host.
+    A_ref.HostRead();
+}
 
 VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
                                        VoxelGraph &graph_,
@@ -18,6 +22,14 @@ VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
     ParallelAssemble();
     // A_ref alone supplies the next level's rediscretized element matrix.
     if (method == CoarseOperator::Rediscretized) { A_hat.Clear(); }
+}
+
+VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_, VoxelGraph &graph_,
+                                       const DenseTensor &blocks, const Array<int> &element_blocks)
+    : reference_fes(reference_fes_), graph(graph_)
+{
+    SetElementBlocks(blocks, &element_blocks);
+    ParallelAssemble();
 }
 
 void VoxelGraphOperator::ParallelAssemble()
@@ -57,7 +69,7 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
         A_ref.SetSize(dofs_per_elem);
         A_ref = 0.0;
         for (const auto &block : child_blocks) { A_ref += block; }
-        SetElementBlocks(A_ref.Data(), 0);
+        SetElementBlocks(DenseTensor(A_ref.Data(), dofs_per_elem, dofs_per_elem, 1));
         return;
     }
 
@@ -93,6 +105,14 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
         return blocks.data() + it->second;
     };
 
+    if (child_blocks.empty())
+    {
+        // HYPRE can reorder the broken CSR on the device during assembly.
+        // GetSubMatrix reads these arrays on the host for the next level.
+        fine_operator.A_hat.HostReadI();
+        fine_operator.A_hat.HostReadJ();
+        fine_operator.A_hat.HostReadData();
+    }
     Array<int> fine_dofs(dofs_per_elem);
     DenseMatrix A_f(dofs_per_elem);
     DenseMatrix C_f;
@@ -129,10 +149,10 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
         }
     }
 
-    SetElementBlocks(owned_blocks.data(), block_size);
+    SetElementBlocks(DenseTensor(owned_blocks.data(), dofs_per_elem, dofs_per_elem, ne));
 }
 
-void VoxelGraphOperator::SetElementBlocks(real_t *blocks, size_t stride)
+void VoxelGraphOperator::SetElementBlocks(const DenseTensor &blocks, const Array<int> *element_blocks)
 {
     const int dofs_per_elem = reference_fes.GetFE(0)->GetDof() * reference_fes.GetVDim();
     const int ne = graph.Size();
@@ -145,8 +165,8 @@ void VoxelGraphOperator::SetElementBlocks(real_t *blocks, size_t stride)
         {
             coarse_dofs[i] = e * dofs_per_elem + i;
         }
-        const DenseMatrix C(blocks + e * stride, dofs_per_elem, dofs_per_elem);
-        A_hat.AddSubMatrix(coarse_dofs, coarse_dofs, C);
+        const int block = element_blocks ? (*element_blocks)[e] : (blocks.SizeK() == 1 ? 0 : e);
+        A_hat.AddSubMatrix(coarse_dofs, coarse_dofs, blocks(block));
     }
     A_hat.Finalize();
 }

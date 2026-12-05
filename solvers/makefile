@@ -21,6 +21,10 @@ GRAPH_SRCS := \
 	graphs/voxel_operator.cpp \
 	graphs/voxel_graph.cpp \
 	graphs/voxel_graph_operator.cpp \
+	graphs/first_coarse_operator.cpp \
+	graphs/galerkin_setup.cpp \
+	graphs/device_prolongation.cpp \
+	graphs/coarse_adjacency.cpp \
 	graphs/voxel_graph_hierarchy.cpp \
 	graphs/cell_ownership.cpp
 
@@ -40,15 +44,15 @@ naive_solver: $(BUILD_DIR)/naive_solver.o $(MESH_OBJS) $(MFEM_LIB_FILE)
 graph_solver: $(BUILD_DIR)/graph_solver.o $(MESH_OBJS) $(GRAPH_OBJS) $(MFEM_LIB_FILE)
 
 $(PROGRAMS):
-	$(MFEM_CXX) $(MFEM_FLAGS) $(filter %.o,$^) -o $@ $(MFEM_LIBS)
+	$(MFEM_CXX) $(MFEM_LINK_FLAGS) $(filter %.o,$^) -o $@ $(MFEM_LIBS)
 
 # library sources from SRC_DIR
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp $(MFEM_DIR)/config/config.mk
 	@mkdir -p $(dir $@)
 	$(MFEM_CXX) $(CXXFLAGS) -c $< -o $@
 
 # solver drivers in this directory
-$(BUILD_DIR)/%.o: %.cpp
+$(BUILD_DIR)/%.o: %.cpp $(MFEM_DIR)/config/config.mk
 	@mkdir -p $(dir $@)
 	$(MFEM_CXX) $(CXXFLAGS) -c $< -o $@
 

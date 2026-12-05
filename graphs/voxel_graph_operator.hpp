@@ -20,6 +20,10 @@ public:
                        const DenseTensor &local_prolongation,
                        CoarseOperator method = CoarseOperator::Galerkin);
 
+    // Assemble the same element blocks used by the first coarse matrix-free apply.
+    VoxelGraphOperator(FiniteElementSpace &reference_fes_, VoxelGraph &graph_,
+                       const DenseTensor &blocks, const Array<int> &element_blocks);
+
     // Parallel matrix A_par = Λᵀ Â Λ in the graph's true dof numbering.
     unique_ptr<HypreParMatrix> TakeParMatrix() { return std::move(A_par); }
 
@@ -42,9 +46,9 @@ private:
     void BuildAHat(VoxelGraphOperator &fine_operator,
                    const DenseTensor &local_prolongation, CoarseOperator method);
 
-    // Consecutive dense blocks form the diagonal of A_hat. A stride of zero
-    // uses the same element matrix on every local voxel.
-    void SetElementBlocks(real_t *blocks, size_t stride);
+    // Broken CSR assembled from a single shared block, per-element blocks,
+    // or a table indexed by element_blocks.
+    void SetElementBlocks(const DenseTensor &blocks, const Array<int> *element_blocks = nullptr);
 
     // Assembles A_par = Λᵀ Â Λ, with Λ the graph's broken to true dof matrix.
     void ParallelAssemble();

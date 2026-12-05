@@ -86,6 +86,9 @@ int main(int argc, char *argv[])
    GSSmoother fine_smoother(fine_A);
    smoothers[nlevels-1] = &fine_smoother;
 
+#ifndef MFEM_USE_SUITESPARSE
+   DenseMatrix coarse_dense;
+#endif
    for (int level = nlevels-2; level >= 0; --level)
    {
       PixelMesh *coarse_mesh = new PixelMesh(meshes[level+1]->CoarsenMesh());
@@ -112,7 +115,12 @@ int main(int argc, char *argv[])
 
       if (level == 0)
       {
+#ifdef MFEM_USE_SUITESPARSE
          smoothers[0] = new UMFPackSolver(*coarse_A.As<SparseMatrix>());
+#else
+         coarse_A.As<SparseMatrix>()->ToDenseMatrix(coarse_dense);
+         smoothers[0] = new DenseMatrixInverse(coarse_dense);
+#endif
       }
       else
       {

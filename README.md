@@ -24,3 +24,28 @@ one MPI rank per part and pass the common prefix:
 ```sh
 mpirun -np 4 ./graph_solver --partitioned-mesh mesh --coarsening naive --coarse-operator rediscretized
 ```
+
+Select the MFEM backend with `-d cpu` (the default) or `-d cuda` in
+`graph_solver`. The short boundary-condition flags are `-dbc` for Dirichlet
+and `-n` for Neumann. CUDA runs the fine voxel operator, diagonal, and load
+assembly on the GPU. The fine H1 operator gathers local DOFs, applies the
+element matrix, and sums directly into the output vector. The finest elasticity
+prolongation and its transpose share scalar interpolation stencils across all
+displacement components and exchange only the required ghost values. CUDA
+also builds coarse graph adjacency and the remaining prolongation matrices.
+Component discovery, distributed numbering, and ownership exchanges use the host.
+
+On the first Galerkin level below the finest, CUDA stores one element matrix
+per occupied-child pattern and one table index per graph component. The
+level operator uses this table directly. Gauss–Seidel and the bottom solver also require an
+assembled matrix. To build the next level, the GPU projects each distinct
+pattern at each child position once. Deeper levels project dense element
+blocks on the GPU. Each rank sums contributions to a remote parent before
+staging its block on the host for MPI. HYPRE assembles the resulting true-DOF
+operators using its configured backend.
+
+For a four-part mesh on a Slurm GPU node, bind one visible GPU per rank:
+
+```sh
+srun -N 1 -n 4 --gpus-per-task=1 ./graph_solver -pm mesh -p e -n -d cuda -t
+```

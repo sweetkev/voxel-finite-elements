@@ -177,3 +177,8 @@ private:
     int GetNeighborDof(const CellIndex &e_cell, int e_dof,
                        const CellIndex &neighbor_cell) const;
 };
+
+// Gather global true DOFs into a rank-local ghost vector. Its transpose sums
+// remote contributions back to the owners. Null when all ghost lists are empty.
+unique_ptr<HypreParMatrix> BuildGhostGather(const VoxelGraph &graph,
+                                            const HYPRE_BigInt *columns, int count);

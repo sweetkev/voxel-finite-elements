@@ -30,10 +30,10 @@ public:
    int Dimension() const { return mesh.Dimension(); }
 
    /** Returns mesh width */
-   const int GetWidth() const { return width; }
+   int GetWidth() const { return width; }
 
    /** Returns mesh height */
-   const int GetHeight() const { return height; }
+   int GetHeight() const { return height; }
 
    /** Returns the grid cell of element i */
    CellIndex GetElementCell(int i) const { return element_to_cell[i]; }
