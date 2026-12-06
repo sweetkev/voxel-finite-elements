@@ -45,7 +45,7 @@ int ChildIndex(const CellIndex &cell)
 
 CellOwnership::CellOwnership(MPI_Comm comm_, const vector<CellIndex> &fine_cells,
                              int nlevels_)
-    : comm(comm_), nlevels(nlevels_), owner(max(nlevels_ - 1, 0))
+    : comm(comm_), nlevels(nlevels_)
 {
     int nranks;
     MPI_Comm_size(comm, &nranks);
@@ -53,7 +53,8 @@ CellOwnership::CellOwnership(MPI_Comm comm_, const vector<CellIndex> &fine_cells
     const int fine_level = nlevels - 1;
     // One coarse level per coarsening: 0, ..., fine_level - 1
     const int ncoarsenings = fine_level;
-    if (ncoarsenings <= 0) { return; }
+    if (nranks == 1 || ncoarsenings <= 0) { return; }
+    owner.resize(ncoarsenings);
 
     // 1. Send each distinct (level, ancestor cell) to its directory rank.
     // Sends vectors [level, i, j, k]
@@ -112,6 +113,11 @@ void CellOwnership::LookupElementNumbers(int level, const vector<CellIndex> &own
 {
     int nranks;
     MPI_Comm_size(comm, &nranks);
+    if (nranks == 1)
+    {
+        for (int e = 0; e < int(owned.size()); ++e) { numbers[owned[e]] = first + e; }
+        return;
+    }
     vector<vector<int>> publish(nranks), queries(nranks);
     for (int e = 0; e < (int)owned.size(); ++e)
     {
@@ -120,7 +126,6 @@ void CellOwnership::LookupElementNumbers(int level, const vector<CellIndex> &own
         auto &buf = publish[DirectoryRank(level, cell, nranks)];
         buf.insert(buf.end(), {cell[0], cell[1], cell[2], first + e});
     }
-    if (nranks == 1) { return; }
 
     for (const auto &[cell, id] : numbers)
     {

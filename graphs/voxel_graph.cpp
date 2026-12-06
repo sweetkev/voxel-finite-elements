@@ -453,9 +453,12 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
 VoxelGraph VoxelGraph::CoarsenNaive(const CellOwnership &ownership, int level)
 {
    vector<CellIndex> owned;
-   for (const auto &[cell, owner] : ownership.GetOwners(level))
+   unordered_map<CellIndex, int> numbers;
+   for (const auto &child : Cells())
    {
-      if (owner == rank) { owned.push_back(cell); }
+      const auto cell = AncestorCell(child, level+1, level);
+      if (numbers.emplace(cell,-1).second && ownership.GetOwner(level,cell) == rank)
+      { owned.push_back(cell); }
    }
    const int ne = owned.size();
    auto offsets = GlobalOffsets(comm, ne);
@@ -475,11 +478,6 @@ VoxelGraph VoxelGraph::CoarsenNaive(const CellOwnership &ownership, int level)
    };
 
    // Query each distinct parent or neighboring grid position once per rank.
-   unordered_map<CellIndex, int> numbers;
-   for (const auto &cell : Cells())
-   {
-      numbers.emplace(AncestorCell(cell, level + 1, level), -1);
-   }
    for (const auto &cell : owned)
    {
       visit_neighbors(cell, [&](const CellIndex &other) { numbers.emplace(other, -1); });

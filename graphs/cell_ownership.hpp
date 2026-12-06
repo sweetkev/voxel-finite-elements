@@ -47,14 +47,7 @@ public:
     // containing local fine elements.
     int GetOwner(int level, const CellIndex &cell) const
     {
-        return owner[level].at(cell);
-    }
-
-    // Cells on coarse `level` that contain local fine elements, mapped to their
-    // owner.
-    const unordered_map<CellIndex, int> &GetOwners(int level) const
-    {
-        return owner[level];
+        return owner.empty() ? 0 : owner[level].at(cell);
     }
 
 private:
