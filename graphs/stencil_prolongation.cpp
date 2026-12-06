@@ -137,9 +137,34 @@ void StencilProlongation::Transpose(const Vector &x, Vector &y, bool absolute) c
     if (halo) { halo->AddMultTranspose(ghosts, y); }
 }
 
-unique_ptr<HypreParMatrix> StencilProlongation::Assemble() const
+unique_ptr<HypreParMatrix> StencilProlongation::Assemble(const Array<int> *fine_ess,
+                                                        const Array<int> *coarse_ess) const
 {
     const int rows = height, vdim = components;
+    Vector fine_mask, coarse_mask;
+    const real_t *fine_bc = nullptr, *coarse_bc = nullptr, *remote_bc = nullptr;
+    if (fine_ess)
+    {
+        fine_mask.SetSize(rows);
+        fine_mask.UseDevice(true);
+        fine_mask = 0.0;
+        fine_mask.SetSubVector(*fine_ess, 1.0);
+        fine_bc = fine_mask.Read();
+    }
+    if (coarse_ess)
+    {
+        coarse_mask.SetSize(width);
+        coarse_mask.UseDevice(true);
+        coarse_mask = 0.0;
+        coarse_mask.SetSubVector(*coarse_ess, 1.0);
+        coarse_bc = coarse_mask.Read();
+        if (halo)
+        {
+            halo->Mult(coarse_mask, ghosts);
+            remote_bc = ghosts.Read();
+        }
+    }
+
     auto diag = make_unique<SparseMatrix>(rows, width, 0);
     auto offd = make_unique<SparseMatrix>(rows, colmap.Size(), 0);
     auto D = diag->WriteI(), O = offd->WriteI();
@@ -174,10 +199,14 @@ unique_ptr<HypreParMatrix> StencilProlongation::Assemble() const
         const int s = row/vdim, c = row%vdim;
         for (int k = I[stencil[s]]; k < I[stencil[s]+1]; ++k)
         {
-            const real_t weight = w[k];
             const int col = cols[base[s]+J[k]];
-            if (col >= 0) { dj[d] = col+c; dv[d++] = weight; }
-            else { oj[o] = -1-col+c; ov[o++] = weight; }
+            const bool remote = col < 0;
+            const int j = (remote ? -1-col : col)+c;
+            const auto bc = remote ? remote_bc : coarse_bc;
+            const bool constrained = (fine_bc && fine_bc[row]) || (bc && bc[j]);
+            const real_t weight = constrained ? 0.0 : w[k];
+            if (remote) { oj[o] = j; ov[o++] = weight; }
+            else { dj[d] = j; dv[d++] = weight; }
         }
     });
 

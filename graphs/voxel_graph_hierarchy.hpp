@@ -78,6 +78,6 @@ private:
 
     // Interpolate each owned fine true dof using a child stencil and its
     // parent's global columns.
-    unique_ptr<HypreParMatrix> CreateProlongation(
-        const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph, bool compact);
+    unique_ptr<StencilProlongation> CreateProlongation(
+        const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph, bool build_halo);
 };

@@ -109,6 +109,7 @@ static void MarkCoarseEssentialDofs(const Operator &P, Array<int> &coarse_ess_tr
     // Identify the coarse essential true dofs: a coarse true dof is essential
     // if it has a nonzero contribution to any fine essential true dof.
     Vector fine_ess_marker(P.Height());
+    fine_ess_marker.UseDevice(true);
     fine_ess_marker = 0.0;
     fine_ess_marker.SetSubVector(fine_ess_true_dofs, 1.0);
     Vector coarse_ess_weight(P.Width());
@@ -144,13 +145,12 @@ HypreParMatrix &VoxelGraphHierarchy::GetParProlongation(int level)
 {
     if (!prolongations[level])
     {
-        auto matrix = finest_transfer->Assemble();
         if (constrained_transfer)
         {
-            matrix->EliminateRows(ess_true_dofs[level+1]);
-            delete matrix->EliminateCols(ess_true_dofs[level]);
+            prolongations[level] = finest_transfer->Assemble(&ess_true_dofs[level+1],
+                                                              &ess_true_dofs[level]);
         }
-        prolongations[level] = std::move(matrix);
+        else { prolongations[level] = finest_transfer->Assemble(); }
     }
     return *prolongations[level];
 }
@@ -199,21 +199,27 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
         }
 #endif
         const double graph_end = MPI_Wtime();
-        const bool compact = i == nlevels - 2;
-        prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph, compact);
-        if (constrained)
         {
-            MarkCoarseEssentialDofs(GetTransferOperator(i), ess_true_dofs[i], ess_true_dofs[i+1]);
+            const bool compact = i == nlevels - 2;
+            auto transfer = CreateProlongation(*coarse_graph, *fine_graph, compact || constrained);
+            if (constrained)
+            {
+                MarkCoarseEssentialDofs(*transfer, ess_true_dofs[i], ess_true_dofs[i+1]);
+            }
             if (compact)
             {
-                constrained_transfer = make_unique<RectangularConstrainedOperator>(
-                    finest_transfer.get(), ess_true_dofs[i], ess_true_dofs[i+1]);
+                finest_transfer = std::move(transfer);
+                if (constrained)
+                {
+                    constrained_transfer = make_unique<RectangularConstrainedOperator>(
+                        finest_transfer.get(), ess_true_dofs[i], ess_true_dofs[i+1]);
+                }
             }
-            else
+            else if (constrained)
             {
-                prolongations[i]->EliminateRows(ess_true_dofs[i+1]);
-                delete prolongations[i]->EliminateCols(ess_true_dofs[i]);
+                prolongations[i] = transfer->Assemble(&ess_true_dofs[i+1], &ess_true_dofs[i]);
             }
+            else { prolongations[i] = transfer->Assemble(); }
         }
         const double transfer_end = MPI_Wtime();
         if (operator_method == CoarseOperator::Galerkin && i == nlevels - 2)
@@ -286,8 +292,8 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
     }
 }
 
-unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
-    const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph, bool compact)
+unique_ptr<StencilProlongation> VoxelGraphHierarchy::CreateProlongation(
+    const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph, bool build_halo)
 {
     const auto &parents = fine_graph.GetFineToCoarseElementMap();
     const int ndof = reference_fes.Dofs();
@@ -346,9 +352,6 @@ unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
     }
     const auto remote_columns = Exchange(comm, replies, counts);
 
-    auto transfer = make_unique<StencilProlongation>(coarse_graph, fine_graph, ndof, vdim,
-        local_prolongation, representative, remote_offset, remote_columns, compact);
-    if (!compact) { return transfer->Assemble(); }
-    finest_transfer = std::move(transfer);
-    return nullptr;
+    return make_unique<StencilProlongation>(coarse_graph, fine_graph, ndof, vdim,
+        local_prolongation, representative, remote_offset, remote_columns, build_halo);
 }

@@ -233,6 +233,43 @@ void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
             }
         }
     }
+
+    // Constrain only rank zero so ranks with empty lists still participate in
+    // exchanging coarse column constraints for both assembled transfers.
+    if (Mpi::Root())
+    {
+        for (int i = 0; i < fine.Height(); i += 2) { essential.Append(i); }
+    }
+    VoxelGraphHierarchy constrained(make_unique<VoxelGraph>(fes, cells, ref), essential,
+                                    levels, owners, ref, element, fine);
+    for (int level = levels-2; level >= 0; --level)
+    {
+        auto &P = hierarchy.GetParProlongation(level);
+        Vector marker(P.Height()), weights(P.Width());
+        marker = 0.0;
+        marker.SetSubVector(essential, 1.0);
+        P.AbsMultTranspose(marker, weights);
+        const auto *w = weights.HostRead();
+        Array<int> coarse_essential;
+        for (int j = 0; j < weights.Size(); ++j)
+        {
+            if (w[j] > 1e-12) { coarse_essential.Append(j); }
+        }
+        RectangularConstrainedOperator expected(&P, coarse_essential, essential);
+        auto &actual = constrained.GetParProlongation(level);
+        Vector x(P.Width()), y(P.Height()), px(P.Height()), pt(P.Width());
+        Vector want(P.Height());
+        x.Randomize(17+Mpi::WorldRank());
+        y.Randomize(31+Mpi::WorldRank());
+        expected.Mult(x, want);
+        actual.Mult(x, px);
+        check("Constrained prolongation", px, want);
+        want.SetSize(P.Width());
+        expected.MultTranspose(y, want);
+        actual.MultTranspose(y, pt);
+        check("Constrained restriction", pt, want);
+        essential = std::move(coarse_essential);
+    }
 }
 
 // A constant unit displacement has zero strain. Its mass energy equals

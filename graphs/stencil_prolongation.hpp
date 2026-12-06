@@ -7,7 +7,7 @@
 class StencilProlongation : public Operator
 {
 public:
-    // Matrix-only construction skips the collective halo setup for Assemble().
+    // Unconstrained matrix-only construction can skip the stencil halo setup.
     StencilProlongation(const VoxelGraph &coarse, const VoxelGraph &fine, int nd, int vdim,
                        const DenseTensor &interpolation, const vector<int> &representatives,
                        const unordered_map<int,int> &remote_offsets,
@@ -17,7 +17,9 @@ public:
     void Mult(const Vector &x, Vector &y) const override;
     void MultTranspose(const Vector &x, Vector &y) const override { Transpose(x, y, false); }
     void AbsMultTranspose(const Vector &x, Vector &y) const override { Transpose(x, y, true); }
-    unique_ptr<HypreParMatrix> Assemble() const;
+    // Constrained assembly is collective, including ranks with empty DOF lists.
+    unique_ptr<HypreParMatrix> Assemble(const Array<int> *fine_ess = nullptr,
+                                        const Array<int> *coarse_ess = nullptr) const;
     HYPRE_BigInt GlobalWidth() const { return global_cols; }
 
     // Shared implementation of transpose and absolute transpose.
