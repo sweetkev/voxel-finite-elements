@@ -2,6 +2,7 @@
 
 #include "mfem.hpp"
 #include <vector>
+#include <limits>
 
 // All-to-all exchange: send[r] goes to rank r. Returns the
 // concatenation of all received buffers ordered by source rank, with the number
@@ -57,3 +58,22 @@ std::vector<T> Exchange(MPI_Comm comm, const std::vector<std::vector<T>> &send,
     return recv_buf;
 }
 
+
+// Returns offsets with offsets[r] the global number of the first of the n
+// elements on rank r, and offsets[nranks] the global count.
+inline std::vector<int> RankOffsets(MPI_Comm comm, int n)
+{
+   int nranks;
+   MPI_Comm_size(comm, &nranks);
+   std::vector<int> counts(nranks);
+   MPI_Allgather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
+   std::vector<int> offsets(nranks + 1, 0);
+   long long total = 0;
+   for (int r = 0; r < nranks; ++r)
+   {
+      total += counts[r];
+      MFEM_VERIFY(total <= std::numeric_limits<int>::max(), "Graph index exceeds int range");
+      offsets[r + 1] = total;
+   }
+   return offsets;
+}

@@ -55,12 +55,13 @@ public:
     int GlobalNE() const { return element_offsets.back(); }
 
     // Adjacency between local elements, in local element numbering.
-    const Table &GetGraph() const { return graph; }
+    const Table &GetGraph() const { EnsureAdjacency(); return graph; }
 
     // Global numbers of the neighbors of each local element that live on
     // other ranks (one row per local element).
     const Table &GetOffRankNeighbors() const
     {
+        EnsureAdjacency();
         return off_rank_neighbors;
     }
 
@@ -91,7 +92,7 @@ public:
 
     const CellIndex &GetElementCell(int e) const { return Cells()[e]; }
 
-    int Size() const { return graph.Size(); }
+    int Size() const { return Cells().size(); }
 
 private:
     const VoxelSpace *space = nullptr;
@@ -104,8 +105,11 @@ private:
 
     // Graph structure. graph holds edges between local elements;
     // off_rank_neighbors holds the global numbers of neighbors on other ranks.
-    Table graph;
-    Table off_rank_neighbors;
+    // The Q1 mask path needs no finest-level edge table. Materialize it only
+    // for callers inspecting fine adjacency or using the generic coarsener.
+    void EnsureAdjacency() const;
+    mutable Table graph;
+    mutable Table off_rank_neighbors;
     vector<CellIndex> element_to_cell;
     const vector<CellIndex> &Cells() const
     { return space ? space->Partition().cells : element_to_cell; }

@@ -1,4 +1,5 @@
 #include "voxel_graph.hpp"
+#include "first_coarsening.hpp"
 #include "coarse_adjacency.hpp"
 #include "mfem.hpp"
 #include <unordered_map>
@@ -71,24 +72,6 @@ Table RemoveSelfConnections(Table &graph)
    return graph_fixed;
 }
 
-// Returns offsets with offsets[r] the global number of the first of the n
-// elements on rank r, and offsets[nranks] the global count.
-vector<int> GlobalOffsets(MPI_Comm comm, int n)
-{
-   int nranks;
-   MPI_Comm_size(comm, &nranks);
-   vector<int> counts(nranks);
-   MPI_Allgather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
-   vector<int> offsets(nranks + 1, 0);
-   long long total = 0;
-   for (int r = 0; r < nranks; ++r)
-   {
-      total += counts[r];
-      offsets[r + 1] = total;
-   }
-   return offsets;
-}
-
 // Returns the rank holding the graph element with global number i.
 int OffsetRank(const vector<int> &offsets, int i)
 {
@@ -133,7 +116,7 @@ VoxelGraph::VoxelGraph(const ParFiniteElementSpace &pfes,
    Mult(element_to_dof, *dof_to_element, new_graph);
    graph = RemoveSelfConnections(new_graph);
 
-   element_offsets = GlobalOffsets(comm, graph.Size());
+   element_offsets = RankOffsets(comm, graph.Size());
    FindOffRankNeighbors(pfes);
 
    // The H1 element-to-dof table already uses MFEM's local numbering.
@@ -157,10 +140,14 @@ VoxelGraph::VoxelGraph(const VoxelSpace &fes, const VoxelReference &reference)
       reference_fes(reference), global_true_dofs(fes.GlobalSize()), num_true_dofs(fes.TrueSize())
 {
     MPI_Comm_rank(comm, &rank);
-    element_offsets = GlobalOffsets(comm, Cells().size());
+    element_offsets = RankOffsets(comm, Cells().size());
     true_partition.SetSize(HYPRE_AssumedPartitionCheck() ? 2 : element_offsets.size());
     copy_n(fes.TruePartition(), true_partition.Size(), true_partition.GetData());
-    fes.BuildAdjacency(graph, off_rank_neighbors);
+}
+
+void VoxelGraph::EnsureAdjacency() const
+{
+    if (space && graph.Size() < 0) { space->BuildAdjacency(graph, off_rank_neighbors); }
 }
 
 int VoxelGraph::ElementRank(int global_e) const
@@ -236,6 +223,18 @@ void VoxelGraph::FindOffRankNeighbors(const ParFiniteElementSpace &pfes)
 VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
                                     int coarse_level)
 {
+   if (space && Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
+   {
+      vector<int> offsets;
+      vector<CellIndex> cells;
+      Table local, remote;
+      if (BuildFirstVoxelGraph(*space, offsets, cells, fine_to_coarse_element_map, local, remote))
+      {
+         return VoxelGraph(comm, std::move(offsets), std::move(local), std::move(remote),
+                           std::move(cells), reference_fes);
+      }
+   }
+   EnsureAdjacency();
    const int nranks = element_offsets.size() - 1;
    const int fine_level = coarse_level + 1;
    const int ne = graph.Size();
@@ -333,7 +332,7 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
       fine_to_coarse[i] = parent;
    }
    const int coarse_ne = coarse_element_to_cell.size();
-   vector<int> coarse_offsets = GlobalOffsets(comm, coarse_ne);
+   vector<int> coarse_offsets = RankOffsets(comm, coarse_ne);
    const int coarse_offset = coarse_offsets[rank];
    vector<vector<int>> assignments(nranks);
    fine_to_coarse_element_map.assign(ne, -1);
@@ -461,7 +460,7 @@ VoxelGraph VoxelGraph::CoarsenNaive(const CellOwnership &ownership, int level)
       { owned.push_back(cell); }
    }
    const int ne = owned.size();
-   auto offsets = GlobalOffsets(comm, ne);
+   auto offsets = RankOffsets(comm, ne);
    const int first = offsets[rank];
    const int dz_max = reference_fes.Dimension() == 3 ? 1 : 0;
    auto visit_neighbors = [&](const CellIndex &cell, auto visit)
@@ -661,7 +660,7 @@ void VoxelGraph::NumberTrueDofs()
     const int ndofs = num_local_dofs;
 
     // 1. Label each local dof with its global number.
-    const vector<int> dof_offsets = GlobalOffsets(comm, ndofs);
+    const vector<int> dof_offsets = RankOffsets(comm, ndofs);
     vector<int> label(ndofs);
     for (int dof = 0; dof < ndofs; ++dof)
     {
@@ -681,7 +680,7 @@ void VoxelGraph::NumberTrueDofs()
     {
         if (owned(dof)) { local_to_true[dof] = ntruedofs++; }
     }
-    const vector<int> truedof_offsets = GlobalOffsets(comm, ntruedofs);
+    const vector<int> truedof_offsets = RankOffsets(comm, ntruedofs);
     for (int dof = 0; dof < ndofs; ++dof)
     {
         if (owned(dof)) { local_to_true[dof] += truedof_offsets[rank]; }

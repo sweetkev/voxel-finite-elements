@@ -236,6 +236,8 @@ void Test(int dim, const string &prefix)
 }
 }
 
+void CheckGraphHierarchy(int dim, bool sparse);
+
 int main(int argc,char **argv)
 {
     Mpi::Init();
@@ -244,5 +246,10 @@ int main(int argc,char **argv)
     Device device(argv[2]);
     Test(2,string(argv[1])+".2d");
     Test(3,string(argv[1])+".3d");
+    for (int dim : {2,3})
+    {
+        CheckGraphHierarchy(dim,false);
+        CheckGraphHierarchy(dim,true);
+    }
     if (Mpi::Root()) { cout << "Voxel space matches native MFEM in 2D and 3D" << endl; }
 }

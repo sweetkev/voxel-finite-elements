@@ -27,6 +27,7 @@ GRAPH_SRCS := \
 	graphs/galerkin_setup.cpp \
 	graphs/device_prolongation.cpp \
 	graphs/coarse_adjacency.cpp \
+	graphs/first_coarsening.cpp \
 	graphs/voxel_graph_hierarchy.cpp \
 	graphs/cell_ownership.cpp
 
@@ -49,7 +50,7 @@ convert_voxel_parts: $(BUILD_DIR)/utilities/convert_voxel_parts.o $(BUILD_DIR)/v
 
 partition_voxels: $(BUILD_DIR)/utilities/partition_voxels.o $(BUILD_DIR)/voxel/partition.o $(MFEM_LIB_FILE)
 
-$(BUILD_DIR)/voxel_space_test: $(BUILD_DIR)/tests/voxel_space.o $(VOXEL_OBJS) $(GRAPH_OBJS) $(MFEM_LIB_FILE)
+$(BUILD_DIR)/voxel_space_test: $(BUILD_DIR)/tests/voxel_space.o $(BUILD_DIR)/tests/graph_coarsening.o $(VOXEL_OBJS) $(GRAPH_OBJS) $(MFEM_LIB_FILE)
 
 $(PROGRAMS) $(BUILD_DIR)/voxel_space_test:
 	$(MFEM_CXX) $(MFEM_LINK_FLAGS) $(filter %.o,$^) -o $@ $(MFEM_LIBS)
