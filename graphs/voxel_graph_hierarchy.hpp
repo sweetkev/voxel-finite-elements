@@ -2,12 +2,13 @@
 
 #include "mfem.hpp"
 #include "voxel_graph.hpp"
-#include "voxel_graph_operator.hpp"
 #include "cell_ownership.hpp"
-#include "device_prolongation.hpp"
+#include "stencil_prolongation.hpp"
 
 using namespace mfem;
 using namespace std;
+
+enum class CoarseOperator { Galerkin, Rediscretized };
 
 class VoxelGraphHierarchy
 {
@@ -65,10 +66,10 @@ private:
     vector<Array<int>> ess_true_dofs;
     // Prolongations from level i to level i + 1 (true dof numbering)
     vector<unique_ptr<HypreParMatrix>> prolongations;
-    unique_ptr<DeviceProlongation> finest_transfer;
+    unique_ptr<StencilProlongation> finest_transfer;
     unique_ptr<RectangularConstrainedOperator> constrained_transfer;
     vector<unique_ptr<HypreParMatrix>> coarse_matrices;
-    // Matrix-free first Galerkin coarsening for device applies.
+    // Matrix-free first Galerkin coarsening for matrix-free applies.
     unique_ptr<Operator> first_coarse_apply;
     // Constrained finest-level operator, owned by the caller.
     Operator &fine_A;

@@ -3,7 +3,6 @@
 #include "galerkin_setup.hpp"
 #include "mfem.hpp"
 #include "voxel_graph.hpp"
-#include "voxel_graph_operator.hpp"
 
 namespace
 {
@@ -187,13 +186,8 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
     int constrained = fine_ess_dofs.Size() > 0;
     MPI_Allreduce(MPI_IN_PLACE, &constrained, 1, MPI_INT, MPI_LOR, fine_graph->GetComm());
 
-    const bool device_galerkin = Device::Allows(Backend::DEVICE_MASK) &&
-                                operator_method == CoarseOperator::Galerkin && reference_fes.GetVDim() <= 3;
-    unique_ptr<VoxelGraphOperator> fine_operator;
-    if (!device_galerkin)
-    {
-        fine_operator = make_unique<VoxelGraphOperator>(reference_fes, *fine_graph, element_matrix);
-    }
+    DenseMatrix full_voxel_matrix;
+    if (operator_method == CoarseOperator::Rediscretized) { full_voxel_matrix = element_matrix; }
     const FirstCoarseOperator *patterns = nullptr;
     DenseTensor element_blocks;
     vector<double> times(timings ? 3 * (nlevels - 1) : 0);
@@ -203,8 +197,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
         auto coarse_graph = make_unique<VoxelGraph>(coarsening == Coarsening::Naive
             ? fine_graph->CoarsenNaive(ownership, i) : fine_graph->CoarsenGraph(ownership, i));
         const double graph_end = timings ? MPI_Wtime() : 0.0;
-        const bool compact = i == nlevels-2 && reference_fes.GetVDim() > 1 &&
-                             Device::Allows(Backend::DEVICE_MASK);
+        const bool compact = i == nlevels-2 && reference_fes.GetVDim() > 1;
         prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph, compact);
         if (constrained)
         {
@@ -221,7 +214,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
             }
         }
         const double transfer_end = timings ? MPI_Wtime() : 0.0;
-        if (device_galerkin && i == nlevels - 2)
+        if (operator_method == CoarseOperator::Galerkin && i == nlevels - 2)
         {
             auto apply = make_unique<FirstCoarseOperator>(*coarse_graph, *fine_graph,
                 reference_fes.GetVDim(), element_matrix, local_prolongation);
@@ -240,7 +233,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                 }
             }
         }
-        else if (device_galerkin)
+        else if (operator_method == CoarseOperator::Galerkin)
         {
             const bool from_table = i == nlevels - 3;
             element_blocks = CoarsenElementBlocks(*coarse_graph, *fine_graph,
@@ -250,9 +243,18 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
         }
         else
         {
-            fine_operator = make_unique<VoxelGraphOperator>(
-                reference_fes, *coarse_graph, *fine_operator, local_prolongation, operator_method);
-            coarse_matrices[i] = fine_operator->TakeParMatrix();
+            // A full voxel includes every reference child, occupied or not.
+            DenseMatrix next(full_voxel_matrix.Height()), child_matrix;
+            next = 0.0;
+            for (int child = 0; child < local_prolongation.SizeK(); ++child)
+            {
+                RAP(full_voxel_matrix, local_prolongation(child), child_matrix);
+                next += child_matrix;
+            }
+            full_voxel_matrix.Swap(next);
+            const int n = full_voxel_matrix.Height();
+            DenseTensor block(full_voxel_matrix.Data(), n, n, 1);
+            coarse_matrices[i] = AssembleBlockMatrix(*coarse_graph, block);
         }
         if (constrained && coarse_matrices[i])
         {
@@ -345,47 +347,9 @@ unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
     }
     const auto remote_columns = Exchange(comm, replies, counts);
 
-    unique_ptr<HypreParMatrix> P;
-    if (Device::Allows(Backend::DEVICE_MASK))
-    {
-        auto transfer = make_unique<DeviceProlongation>(coarse_graph, fine_graph, ndof, vdim,
-            local_prolongation, representative, remote_offset, remote_columns, compact);
-        if (compact) { finest_transfer = std::move(transfer); }
-        else { P = transfer->Assemble(); }
-    }
-    else
-    {
-        Array<int> I(nrows + 1);
-        Array<HYPRE_BigInt> J;
-        Array<real_t> values;
-        I[0] = 0;
-        int row = 0;
-        for (int i : representative)
-        {
-            const int e = i / ndof, ldof = i % ndof;
-            const int parent = parents[e];
-            const bool local = local_parent(parent);
-            const int base = local ? (parent - first_parent) * ndof : remote_offset.at(parent);
-            const auto &block = local_prolongation(ChildIndex(fine_graph.GetElementCell(e)));
-            // Each component uses the same scalar interpolation stencil.
-            for (int c = 0; c < vdim; ++c)
-            {
-                for (int j = 0; j < ndof; ++j)
-                {
-                    const real_t weight = block(ldof, j);
-                    if (weight == 0.0) { continue; }
-                    const auto column = local ? coarse_graph.GlobalTrueDof(base + j)
-                                              : remote_columns[base + j];
-                    J.Append(column + c);
-                    values.Append(weight);
-                }
-                I[++row] = J.Size();
-            }
-        }
-        P = make_unique<HypreParMatrix>(comm, nrows, fine_graph.GlobalTrueSize(),
-            coarse_graph.GlobalTrueSize(), I.GetData(), J.GetData(), values.GetData(),
-            fine_graph.TruePartition(), coarse_graph.TruePartition());
-    }
-
-    return P;
+    auto transfer = make_unique<StencilProlongation>(coarse_graph, fine_graph, ndof, vdim,
+        local_prolongation, representative, remote_offset, remote_columns, compact);
+    if (!compact) { return transfer->Assemble(); }
+    finest_transfer = std::move(transfer);
+    return nullptr;
 }

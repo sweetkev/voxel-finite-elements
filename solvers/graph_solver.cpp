@@ -1,7 +1,6 @@
 #include "mfem.hpp"
 #include "voxel_image.hpp"
 #include "voxel_graph.hpp"
-#include "voxel_graph_operator.hpp"
 #include "voxel_operator.hpp"
 #include "voxel_graph_hierarchy.hpp"
 #include "cell_ownership.hpp"

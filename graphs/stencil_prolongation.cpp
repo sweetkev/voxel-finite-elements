@@ -1,5 +1,5 @@
 #include "halo.hpp"
-#include "device_prolongation.hpp"
+#include "stencil_prolongation.hpp"
 #include "general/forall.hpp"
 #include "general/scan.hpp"
 #include <map>
@@ -17,7 +17,7 @@ void AllocateEntries(SparseMatrix &csr)
 }
 }
 
-DeviceProlongation::DeviceProlongation(const VoxelGraph &coarse, const VoxelGraph &fine,
+StencilProlongation::StencilProlongation(const VoxelGraph &coarse, const VoxelGraph &fine,
     int nd, int vdim, const DenseTensor &interpolation, const vector<int> &representatives,
     const unordered_map<int,int> &remote_offsets, const vector<HYPRE_BigInt> &remote_columns,
     bool build_halo)
@@ -92,7 +92,7 @@ DeviceProlongation::DeviceProlongation(const VoxelGraph &coarse, const VoxelGrap
     }
 }
 
-void DeviceProlongation::Mult(const Vector &x, Vector &y) const
+void StencilProlongation::Mult(const Vector &x, Vector &y) const
 {
     if (halo) { halo->Mult(x, ghosts); }
     const int vd = components;
@@ -113,7 +113,7 @@ void DeviceProlongation::Mult(const Vector &x, Vector &y) const
     });
 }
 
-void DeviceProlongation::Transpose(const Vector &x, Vector &y, bool absolute) const
+void StencilProlongation::Transpose(const Vector &x, Vector &y, bool absolute) const
 {
     y.UseDevice(true);
     y = 0.0;
@@ -137,7 +137,7 @@ void DeviceProlongation::Transpose(const Vector &x, Vector &y, bool absolute) co
     if (halo) { halo->AddMultTranspose(ghosts, y); }
 }
 
-unique_ptr<HypreParMatrix> DeviceProlongation::Assemble() const
+unique_ptr<HypreParMatrix> StencilProlongation::Assemble() const
 {
     const int rows = height, vdim = components;
     auto diag = make_unique<SparseMatrix>(rows, width, 0);

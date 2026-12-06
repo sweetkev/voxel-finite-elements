@@ -1,4 +1,4 @@
-#include "voxel_graph.hpp"
+#include "voxel_graph_hierarchy.hpp"
 #include "voxel_operator.hpp"
 #include <map>
 #include <set>
@@ -172,6 +172,70 @@ void CheckInterpolation(int dim, int order)
     }
 }
 
+void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
+                   ParFiniteElementSpace &fes, HypreParMatrix &fine)
+{
+    const int levels = 3;
+    const auto &cells = space.Partition().cells;
+    CellOwnership owners(space.Comm(), cells, levels);
+    Array<int> essential;
+    DenseMatrix element;
+    ref.ElementMatrix(space.Partition().h, space.Components() > 1, element);
+    VoxelGraphHierarchy hierarchy(make_unique<VoxelGraph>(fes, cells, ref), essential,
+                                 levels, owners, ref, element, fine, false,
+                                 Coarsening::Graph, CoarseOperator::Galerkin, false);
+    auto check = [&](const char *name, const Vector &actual, const Vector &expected)
+    {
+        Vector error(actual);
+        error -= expected;
+        const auto comm = space.Comm();
+        const real_t diff = sqrt(InnerProduct(comm,error,error));
+        const real_t scale = 1 + sqrt(InnerProduct(comm,expected,expected));
+        MFEM_VERIFY(diff < 1e-9*scale, name << " disagrees with assembled reference: " << diff/scale);
+    };
+    for (int level = levels-2; level >= 0; --level)
+    {
+        auto &transfer = hierarchy.GetTransferOperator(level);
+        auto &P = hierarchy.GetParProlongation(level);
+        Vector x(P.Width()), y(P.Height()), px(P.Height()), pt(P.Width());
+        x.Randomize(17+Mpi::WorldRank());
+        y.Randomize(31+Mpi::WorldRank());
+        Vector want(P.Height());
+        P.Mult(x,want);
+        transfer.Mult(x,px);
+        check("Prolongation",px,want);
+        want.SetSize(P.Width());
+        P.MultTranspose(y,want);
+        transfer.MultTranspose(y,pt);
+        check("Restriction",pt,want);
+
+        // Apply P^T A P to each global basis vector. This also checks each
+        // diagonal entry with the independently assembled fine-grid matrix.
+        auto &finer = hierarchy.GetParOperator(level+1);
+        auto &op = hierarchy.GetParOperator(level);
+        Vector diagonal(P.Width()), ax(P.Height());
+        op.AssembleDiagonal(diagonal);
+        const auto first = P.GetColStarts()[HYPRE_AssumedPartitionCheck() ? 0 : Mpi::WorldRank()];
+        for (HYPRE_BigInt col = 0; col < P.GetGlobalNumCols(); ++col)
+        {
+            x = 0.0;
+            const auto local = col-first;
+            if (local >= 0 && local < x.Size()) { x.HostReadWrite()[local] = 1.0; }
+            P.Mult(x,px);
+            finer.Mult(px,ax);
+            P.MultTranspose(ax,want);
+            op.Mult(x,pt);
+            check("Coarse operator",pt,want);
+            if (local >= 0 && local < x.Size())
+            {
+                const real_t d = want.HostRead()[local];
+                MFEM_VERIFY(abs(diagonal.HostRead()[local]-d) < 1e-9*(1+abs(d)),
+                            "Incorrect coarse diagonal");
+            }
+        }
+    }
+}
+
 void Test(int dim, const string &prefix)
 {
     CheckInterpolation(dim,1);
@@ -229,6 +293,7 @@ void Test(int dim, const string &prefix)
 
         VoxelGraph native_graph(fes,part.cells,ref);
         VoxelSpace from_fes(fes);
+        CheckGalerkin(from_fes,ref,fes,*A);
         Check(from_fes,fes,ref,input,action,diagonal,load,native_graph);
         VoxelSpace binary(MPI_COMM_WORLD,VoxelPartition::Read(prefix,MPI_COMM_WORLD),vd);
         Check(binary,fes,ref,input,action,diagonal,load,native_graph);

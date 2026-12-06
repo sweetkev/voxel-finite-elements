@@ -4,11 +4,11 @@
 
 // One row per owned scalar node. Each row selects a reference interpolation
 // stencil and the node columns of a coarse parent. All components share it.
-class DeviceProlongation : public Operator
+class StencilProlongation : public Operator
 {
 public:
     // Matrix-only construction skips the collective halo setup for Assemble().
-    DeviceProlongation(const VoxelGraph &coarse, const VoxelGraph &fine, int nd, int vdim,
+    StencilProlongation(const VoxelGraph &coarse, const VoxelGraph &fine, int nd, int vdim,
                        const DenseTensor &interpolation, const vector<int> &representatives,
                        const unordered_map<int,int> &remote_offsets,
                        const vector<HYPRE_BigInt> &remote_columns, bool build_halo);

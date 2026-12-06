@@ -172,12 +172,13 @@ unique_ptr<HypreParMatrix> AssembleBlockMatrix(const VoxelGraph &graph, const De
     auto J = csr.WriteJ();
     auto data = csr.WriteData();
     const auto indices = ids ? ids->Read() : nullptr;
+    const bool uniform = blocks.SizeK() == 1;
     const auto K = blocks.Read();
     mfem::forall(rows*n, [=] MFEM_HOST_DEVICE(int i)
     {
         const int row = i/n, col = i%n, e = row/n;
         J[i] = e*n+col;
-        data[i] = K[(indices ? indices[e] : e)*n*n + col*n + row%n];
+        data[i] = K[(indices ? indices[e] : (uniform ? 0 : e))*n*n + col*n + row%n];
     });
     auto lambda = graph.MakeBrokenToTrueDofMatrix();
     HypreParMatrix broken(graph.GetComm(), lambda->GetGlobalNumRows(), lambda->RowPart(), &csr);
