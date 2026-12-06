@@ -8,28 +8,26 @@ namespace
 {
 // Keep the multigrid vectors in the original partition. Omitting zero-length
 // partitions preserves every global column number and every local row index.
-class CoarseSmoother : public Solver
+class CoarseSolver : public Solver
 {
-    const bool coarsest;
     const int vdim;
     MPI_Comm active = MPI_COMM_NULL;
     unique_ptr<HypreParMatrix> active_matrix;
-    unique_ptr<Solver> smoother;
+    unique_ptr<HypreBoomerAMG> amg;
 
     void Clear()
     {
-        smoother.reset();
+        amg.reset();
         active_matrix.reset();
         if (active != MPI_COMM_NULL) { MPI_Comm_free(&active); }
     }
 
 public:
-    CoarseSmoother(HypreParMatrix &A, bool coarsest_, int vdim_)
-        : coarsest(coarsest_), vdim(vdim_)
+    CoarseSolver(HypreParMatrix &A, int vdim_) : vdim(vdim_)
     {
         SetOperator(A);
     }
-    ~CoarseSmoother() override { Clear(); }
+    ~CoarseSolver() override { Clear(); }
 
     void SetOperator(const Operator &op) override
     {
@@ -73,44 +71,34 @@ public:
         }
 
         auto &matrix = active_matrix ? *active_matrix : A;
-        if (coarsest)
-        {
-            auto amg = make_unique<HypreBoomerAMG>(matrix);
-            if (vdim > 1) { amg->SetSystemsOptions(vdim, /*order_bynodes=*/false); }
-            amg->SetPrintLevel(0);
-            smoother = std::move(amg);
-        }
-        else
-        {
-            auto gs = make_unique<HypreSmoother>(matrix, HypreSmoother::l1GS);
-            gs->SetOperatorSymmetry(true);
-            smoother = std::move(gs);
-        }
+        amg = make_unique<HypreBoomerAMG>(matrix);
+        if (vdim > 1) { amg->SetSystemsOptions(vdim, /*order_bynodes=*/false); }
+        amg->SetPrintLevel(0);
     }
 
     void Mult(const Vector &x, Vector &y) const override
     {
-        if (smoother)
+        if (amg)
         {
-            smoother->iterative_mode = iterative_mode;
-            smoother->Mult(x, y);
+            amg->iterative_mode = iterative_mode;
+            amg->Mult(x, y);
         }
     }
 
     void MultTranspose(const Vector &x, Vector &y) const override
     {
-        if (smoother)
+        if (amg)
         {
-            smoother->iterative_mode = iterative_mode;
-            smoother->MultTranspose(x, y);
+            amg->iterative_mode = iterative_mode;
+            amg->MultTranspose(x, y);
         }
     }
 };
 }
 
-unique_ptr<Solver> VoxelGraphHierarchy::CreateCoarseSmoother(int level)
+unique_ptr<Solver> VoxelGraphHierarchy::CreateCoarseSolver()
 {
-    return make_unique<CoarseSmoother>(GetCoarseMatrix(level), level == 0, reference_fes.GetVDim());
+    return make_unique<CoarseSolver>(GetCoarseMatrix(0), reference_fes.GetVDim());
 }
 
 // Propagate essential true dofs through nonzero interpolation weights before
@@ -172,8 +160,8 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                     int nlevels,
                     const CellOwnership &ownership,
                     const VoxelReference &reference_fes_,
-                    const DenseMatrix &element_matrix, Operator &fine_A_, bool timings,
-                    Coarsening coarsening, CoarseOperator operator_method, bool assemble_first_coarse)
+                    const DenseMatrix &element_matrix, Operator &fine_A_,
+                    Coarsening coarsening, CoarseOperator operator_method)
                     : fine_A(fine_A_),
                       reference_fes(reference_fes_)
 {
@@ -194,10 +182,10 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
     }
     const FirstCoarseOperator *patterns = nullptr;
     DenseTensor element_blocks;
-    vector<double> times(timings ? 3 * (nlevels - 1) : 0);
+    vector<double> times(3 * (nlevels - 1));
     for (int i = nlevels - 2; i >= 0; --i)
     {
-        const double start = timings ? MPI_Wtime() : 0.0;
+        const double start = MPI_Wtime();
         auto coarse_graph = make_unique<VoxelGraph>(coarsening == Coarsening::Naive
             ? fine_graph->CoarsenNaive(ownership, i) : fine_graph->CoarsenGraph(ownership, i));
 #if defined(HYPRE_USING_CUSPARSE) && MFEM_HYPRE_VERSION == 30100
@@ -210,7 +198,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
             HYPRE_SetSpMVUseVendor(0);
         }
 #endif
-        const double graph_end = timings ? MPI_Wtime() : 0.0;
+        const double graph_end = MPI_Wtime();
         const bool compact = i == nlevels-2 && reference_fes.GetVDim() > 1;
         prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph, compact);
         if (constrained)
@@ -227,16 +215,16 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                 delete prolongations[i]->EliminateCols(ess_true_dofs[i]);
             }
         }
-        const double transfer_end = timings ? MPI_Wtime() : 0.0;
+        const double transfer_end = MPI_Wtime();
         if (operator_method == CoarseOperator::Galerkin && i == nlevels - 2)
         {
             auto apply = make_unique<FirstCoarseOperator>(*coarse_graph, *fine_graph,
                 reference_fes.GetVDim(), element_matrix, local_prolongation);
-            if (assemble_first_coarse || i == 0)
+            if (i == 0)
             {
                 coarse_matrices[i] = AssembleBlockMatrix(*coarse_graph, apply->Blocks(), &apply->ElementBlocks());
             }
-            if (i > 0)
+            else
             {
                 patterns = apply.get();
                 first_coarse_apply = std::move(apply);
@@ -275,14 +263,11 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
             coarse_matrices[i]->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE);
         }
         fine_graph = std::move(coarse_graph);
-        if (timings)
-        {
-            times[3*i] = graph_end - start;
-            times[3*i + 1] = transfer_end - graph_end;
-            times[3*i + 2] = MPI_Wtime() - transfer_end;
-        }
+        times[3*i] = graph_end - start;
+        times[3*i + 1] = transfer_end - graph_end;
+        times[3*i + 2] = MPI_Wtime() - transfer_end;
     }
-    if (timings && !times.empty())
+    if (!times.empty())
     {
         vector<double> maxima(times.size());
         MPI_Comm comm = fine_graph->GetComm();

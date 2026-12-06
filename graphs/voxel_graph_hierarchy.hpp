@@ -20,9 +20,8 @@ public:
                         const CellOwnership &ownership,
                         const VoxelReference &reference_fes,
                         const DenseMatrix &element_matrix, Operator &fine_A,
-                        bool timings = false, Coarsening coarsening = Coarsening::Graph,
-                        CoarseOperator operator_method = CoarseOperator::Galerkin,
-                        bool assemble_first_coarse = true);
+                        Coarsening coarsening = Coarsening::Graph,
+                        CoarseOperator operator_method = CoarseOperator::Galerkin);
 
     // Parallel operator on the given level (0 is coarsest). On the finest
     // level this is fine_A.
@@ -44,8 +43,8 @@ public:
         return *coarse_matrices[level];
     }
 
-    // BoomerAMG on level zero, symmetric l1GS on intermediate levels.
-    unique_ptr<Solver> CreateCoarseSmoother(int level);
+    // BoomerAMG on the assembled bottom level.
+    unique_ptr<Solver> CreateCoarseSolver();
 
     // Parallel prolongation from level to level + 1 (true dofs to true dofs),
     // with the essential true dofs of both levels eliminated.

@@ -22,7 +22,7 @@ For an MFEM mesh already split into `mesh.000000`, `mesh.000001`, etc., use
 one MPI rank per part and pass the common prefix:
 
 ```sh
-mpirun -np 4 ./graph_solver --partitioned-mesh mesh --coarsening naive --coarse-operator rediscretized
+mpirun -np 4 ./graph_solver -m mesh --coarsening naive --coarse-operator rediscretized
 ```
 
 ## Partitioned Q1 voxel input
@@ -36,7 +36,7 @@ and partition assignment. Supply distinct input and output prefixes.
 
 ```sh
 srun -n 64 ./convert_voxel_parts -m /data/Bone72kVoxel64/level_0.mesh -o /data/bone.q1
-srun -n 64 ./graph_solver --frontend voxel -m /data/bone.q1 -n -t -p e
+srun -n 64 ./graph_solver -m /data/bone.q1 -n -p e
 ```
 
 To preprocess a serial MFEM mesh or occupancy image, run one process and specify
@@ -47,7 +47,7 @@ fit in host memory on the preprocessing node.
 ```sh
 ./partition_voxels -m ../voxel_data/bone_72k.mesh -np 4 -o /data/bone4.q1
 ./partition_voxels -m ../voxel_data/cube.nhdr -np 4 -o /data/cube4.q1
-srun -N 1 -n 4 --gpus-per-task=1 ./graph_solver -fe voxel -m /data/cube4.q1 -d cuda -t
+srun -N 1 -n 4 --gpus-per-task=1 ./graph_solver -m /data/cube4.q1 -d cuda
 ```
 
 The image reader accepts attached raw NRRD (`.nrrd`) and detached raw NRRD
@@ -58,16 +58,15 @@ cells. A supplied `space origin` locates the center of the first sample. With
 no origin, the first lower corner is zero. Detached data paths are relative to
 the header.
 
-The default `--frontend mfem` reads MFEM partitions. Both front ends use
-`VoxelSpace` for Q1. The binary path builds connectivity, shared-node ownership,
+The solver detects the input format from the header of rank zero's partition.
+Both formats use `VoxelSpace` for Q1. The binary path builds connectivity, shared-node ownership,
 and physical boundaries directly from integer cell indices. It runs without
 constructing an MFEM mesh or FE space. Coincident fine vertices share a node,
 including at edge-only and corner-only contacts. The MFEM front end also
 supports higher orders through the native FE space.
 
-`--rhs auto` uses native MFEM fast assembly for MFEM input and the constant
-voxel load for binary input. Use `--rhs voxel` on Q1 MFEM input to compare
-assembly independently of input format. The default Dirichlet condition covers
+MFEM input uses native MFEM fast assembly for the right-hand side. Binary input
+uses the constant voxel load. The default Dirichlet condition covers
 the entire physical boundary, including cavities. Use `--boundary-attribute N`
 to constrain just label `N`. Converters preserve MFEM boundary labels. Exterior
 faces of an occupancy image have label 1.
@@ -119,7 +118,7 @@ the ownership directory.
 
 The first Galerkin level stores one element matrix per occupied-child pattern
 and one table index per graph component. Chebyshev applies this table directly.
-Gauss–Seidel and the bottom solver also require an assembled matrix. The finest
+If this level is the bottom grid, BoomerAMG uses an assembled matrix. The finest
 elasticity transfer shares scalar interpolation stencils across displacement
 components. Deeper levels project dense element blocks and assemble true-DOF
 operators with HYPRE. Each rank sums contributions to a remote parent before
@@ -128,7 +127,7 @@ sending the block to its owner.
 For a four-part mesh on a Slurm GPU node, bind one visible GPU per rank:
 
 ```sh
-srun -N 1 -n 4 --gpus-per-task=1 ./graph_solver -pm mesh -p e -n -d cuda -t
+srun -N 1 -n 4 --gpus-per-task=1 ./graph_solver -m mesh -p e -n -d cuda
 ```
 
 The graph solver uses degree-2 diagonally scaled Chebyshev smoothing on every
@@ -136,7 +135,6 @@ noncoarsest level and BoomerAMG on the assembled bottom grid. Select the
 polynomial with `--chebyshev-kind first` (default) or `--chebyshev-kind fourth`.
 For each level's power-method estimate ρ of the largest eigenvalue of the
 Jacobi-scaled operator, the first-kind interval is [0.3ρ, 1.2ρ] and the
-fourth-kind interval is [0, 1.2ρ]. To use ℓ₁
-Gauss–Seidel on just the level immediately below the finest, pass
-`--first-coarse-smoother l1gs`. For timing comparisons across smoothers,
+fourth-kind interval is [0, 1.2ρ]. Each run reports setup and solve timings
+and recomputes the final relative residual. For timing comparisons across Chebyshev kinds,
 `--true-rtol 1e-10` stops CG at a recomputed relative Euclidean residual.

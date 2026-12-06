@@ -1,6 +1,7 @@
 #include "partition.hpp"
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <unordered_set>
@@ -11,6 +12,8 @@ using namespace std;
 
 namespace
 {
+constexpr char voxel_magic[] = "VOXELQ1"; // The file signature includes the terminating NUL.
+
 template <typename T> void Put(ostream &out, const T &v)
 {
     out.write(reinterpret_cast<const char*>(&v), sizeof(v));
@@ -52,7 +55,7 @@ void VoxelPartition::Write(const string &prefix, int rank, int nranks, uint64_t 
     const string temporary = name+".tmp."+to_string(file_set);
     ofstream out(temporary, ios::binary);
     MFEM_VERIFY(out, "Cannot create " << name);
-    out.write("VOXELQ1\0", 8);
+    out.write(voxel_magic, sizeof(voxel_magic));
     for (int n : {1, dim, rank, nranks}) { Put(out, n); }
     Put(out, file_set);
     Put(out, h);
@@ -69,6 +72,23 @@ void VoxelPartition::Write(const string &prefix, int rank, int nranks, uint64_t 
     }
 }
 
+bool VoxelPartition::IsBinary(const string &prefix, MPI_Comm comm)
+{
+    int rank;
+    MPI_Comm_rank(comm, &rank);
+    bool binary = false;
+    if (rank == 0)
+    {
+        const string name = MakeParFilename(prefix + ".", 0);
+        ifstream in(name, ios::binary);
+        char header[sizeof(voxel_magic)];
+        MFEM_VERIFY(in.read(header, sizeof(header)), "Cannot read mesh partition header in " << name);
+        binary = memcmp(header, voxel_magic, sizeof(header)) == 0;
+    }
+    MPI_Bcast(&binary, 1, MPI_C_BOOL, 0, comm);
+    return binary;
+}
+
 VoxelPartition VoxelPartition::Read(const string &prefix, MPI_Comm comm)
 {
     CheckLayout();
@@ -78,9 +98,9 @@ VoxelPartition VoxelPartition::Read(const string &prefix, MPI_Comm comm)
     const string name = MakeParFilename(prefix + ".", rank);
     ifstream in(name, ios::binary);
     MFEM_VERIFY(in, "Cannot open " << name);
-    char magic[8];
-    in.read(magic, 8);
-    MFEM_VERIFY(in && memcmp(magic, "VOXELQ1\0", 8) == 0 && Get<int>(in) == 1,
+    char magic[sizeof(voxel_magic)];
+    in.read(magic, sizeof(magic));
+    MFEM_VERIFY(in && memcmp(magic, voxel_magic, sizeof(magic)) == 0 && Get<int>(in) == 1,
                 "Invalid voxel partition header in " << name);
     VoxelPartition part;
     part.dim = Get<int>(in);

@@ -20,6 +20,8 @@ struct VoxelPartition
 
     static VoxelPartition FromMesh(const mfem::Mesh &mesh, MPI_Comm comm,
                                    mfem::Array<int> *corners = nullptr);
+    // Collectively detect binary voxel input from the header of rank zero's partition.
+    static bool IsBinary(const std::string &prefix, MPI_Comm comm);
     static VoxelPartition Read(const std::string &prefix, MPI_Comm comm);
     // Generate once per conversion. Readers can detect a mix of old and new shards.
     static uint64_t NewFileSet(MPI_Comm comm);

@@ -40,14 +40,6 @@ public:
     bool RequiresUpdatedSolution() const override { return true; }
 };
 
-ParMesh LoadParMesh(const string &prefix)
-{
-    const string name = MakeParFilename(prefix + ".", Mpi::WorldRank());
-    ifstream part(name);
-    MFEM_VERIFY(part, "Cannot open mesh partition " << name);
-    return ParMesh(MPI_COMM_WORLD, part, false);
-}
-
 int main(int argc, char *argv[])
 {
     // Initialize MPI and hypre.
@@ -60,28 +52,20 @@ int main(int argc, char *argv[])
     string problem = "poisson";
     string coarsening = "graph";
     string coarse_operator = "galerkin";
-    string first_coarse_smoother = "chebyshev";
     string chebyshev_kind = "first";
     real_t true_rtol = 0.0;
     bool dirichlet = true;
-    bool timings = false;
     string device_config = "cpu";
     string prefix;
-    string frontend = "mfem", rhs = "auto";
     int boundary_attribute = 0;
 
     OptionsParser args(argc, argv);
-    args.AddOption(&frontend, "-fe", "--frontend", "Fine space input: mfem or voxel (partitioned binary Q1).");
-    args.AddOption(&rhs, "-rhs", "--rhs", "Domain load assembly: mfem, voxel or auto (use input frontend).");
     args.AddOption(&boundary_attribute, "-ba", "--boundary-attribute", "Dirichlet face label (0 for the whole boundary).");
     args.AddOption(&device_config, "-d", "--device", "MFEM device configuration (cpu, omp or cuda).");
-    args.AddOption(&prefix, "-m", "--mesh", "Mesh prefix");
-    args.AddOption(&prefix, "-pm", "--partitioned-mesh", "Prefix of rank-numbered MFEM mesh files.");
+    args.AddOption(&prefix, "-m", "--mesh", "Prefix of rank-numbered MFEM or binary voxel partitions.");
     args.AddOption(&coarsening, "-c", "--coarsening", "Coarsening method: graph or naive.");
     args.AddOption(&coarse_operator, "-co", "--coarse-operator",
                    "Coarse operator: galerkin or rediscretized.");
-    args.AddOption(&first_coarse_smoother, "-fcs", "--first-coarse-smoother",
-                   "Smoother on the level below the finest (above the bottom): l1gs or chebyshev.");
     args.AddOption(&chebyshev_kind, "-ck", "--chebyshev-kind",
                    "Degree-2 Chebyshev smoother on each Chebyshev level: first or fourth kind.");
     args.AddOption(&true_rtol, "-tr", "--true-rtol",
@@ -91,8 +75,6 @@ int main(int argc, char *argv[])
     args.AddOption(&problem, "-p", "--problem", "Problem: poisson (p) or elasticity (e).");
     args.AddOption(&dirichlet, "-dbc", "--dirichlet", "-n", "--neumann",
                    "Dirichlet or Neumann BCs");
-    args.AddOption(&timings, "-t", "--timings", "-nt", "--no-timings",
-                   "Report setup and solve times.");
     args.ParseCheck();
     Device device(device_config);
 #if defined(HYPRE_USING_GPU_AWARE_MPI) && MFEM_HYPRE_VERSION >= 23100
@@ -106,8 +88,6 @@ int main(int argc, char *argv[])
                 "--coarsening expects graph or naive.");
     MFEM_VERIFY(coarse_operator == "galerkin" || coarse_operator == "rediscretized",
                 "--coarse-operator expects galerkin or rediscretized.");
-    MFEM_VERIFY(first_coarse_smoother == "l1gs" || first_coarse_smoother == "chebyshev",
-                "--first-coarse-smoother expects l1gs or chebyshev.");
     MFEM_VERIFY(chebyshev_kind == "first" || chebyshev_kind == "fourth",
                 "--chebyshev-kind expects first or fourth.");
     const auto kind = chebyshev_kind == "fourth" ? ChebyshevKind::Fourth : ChebyshevKind::First;
@@ -121,16 +101,13 @@ int main(int argc, char *argv[])
         if (Mpi::Root()) { cout << stage << endl; }
     };
 
-    const bool binary = frontend == "voxel";
-    MFEM_VERIFY(binary || frontend == "mfem", "--frontend expects mfem or voxel");
-    if (rhs == "auto") { rhs = frontend; }
-    MFEM_VERIFY(rhs == "voxel" || rhs == "mfem", "--rhs expects mfem, voxel, or auto");
-    MFEM_VERIFY(!binary || (order == 1 && rhs == "voxel"), "Binary voxel input requires Q1 and voxel RHS");
-    MFEM_VERIFY(rhs != "voxel" || order == 1, "Voxel RHS requires Q1");
     MFEM_VERIFY(boundary_attribute >= 0 && order >= 1 && (nlevels == -1 || nlevels > 0),
                 "Invalid boundary attribute, order or level count");
     const MPI_Comm comm = MPI_COMM_WORLD;
     const double frontend_start = MPI_Wtime();
+    const bool binary = VoxelPartition::IsBinary(prefix, comm);
+    report(binary ? "Using binary Q1 voxel input and voxel RHS assembly"
+                  : "Using MFEM mesh input and MFEM RHS assembly");
     unique_ptr<ParMesh> mesh;
     unique_ptr<H1_FECollection> fec;
     unique_ptr<ParFiniteElementSpace> pfes;
@@ -139,7 +116,7 @@ int main(int argc, char *argv[])
     int vdim;
     if (binary)
     {
-        report("Reading partitioned voxel input");
+        MFEM_VERIFY(order == 1, "Binary voxel input requires Q1");
         auto partition = VoxelPartition::Read(prefix, comm);
         dim = partition.dim;
         vdim = elasticity ? dim : 1;
@@ -147,8 +124,10 @@ int main(int argc, char *argv[])
     }
     else
     {
-        report("Loading parallel mesh");
-        mesh = make_unique<ParMesh>(LoadParMesh(prefix));
+        const string name = MakeParFilename(prefix + ".", Mpi::WorldRank());
+        ifstream part(name);
+        MFEM_VERIFY(part, "Cannot open mesh partition " << name);
+        mesh = make_unique<ParMesh>(comm, part, false);
         dim = mesh->Dimension();
         vdim = elasticity ? dim : 1;
         fec = make_unique<H1_FECollection>(order, dim);
@@ -215,7 +194,7 @@ int main(int argc, char *argv[])
     force = 0.0;
     force[vdim-1] = elasticity ? -235.0 : 1.0;
     report("Assembling right-hand side");
-    if (rhs == "voxel") { AssembleVoxelLoad(*space, force, b); }
+    if (binary) { AssembleVoxelLoad(*space, force, b); }
     else
     {
         ConstantCoefficient one(1);
@@ -244,8 +223,7 @@ int main(int argc, char *argv[])
             : make_unique<VoxelGraph>(*pfes, std::move(higher_order_cells), reference);
         report("Building multigrid graph hierarchy");
         return VoxelGraphHierarchy(std::move(fine_graph), ess_dofs, nlevels, ownership,
-                reference, voxel_op->GetElementMatrix(), *A, timings, method, operator_method,
-                first_coarse_smoother == "l1gs");
+                reference, voxel_op->GetElementMatrix(), *A, method, operator_method);
     }();
 
     report("Setting up multigrid operators and smoothers");
@@ -276,10 +254,9 @@ int main(int argc, char *argv[])
             : graph_hierarchy.GetGlobalCoarseSize(level);
         if (Mpi::Root()) { cout << "Level " << level << ": " << ndofs << " DOFs" << endl; }
 
-        if (level < nlevels - 1 &&
-            (level == 0 || (level == nlevels - 2 && first_coarse_smoother == "l1gs")))
+        if (level == 0 && nlevels > 1)
         {
-            smoothers[level] = graph_hierarchy.CreateCoarseSmoother(level).release();
+            smoothers[level] = graph_hierarchy.CreateCoarseSolver().release();
             continue;
         }
         auto &op = *operators[level];
@@ -315,19 +292,19 @@ int main(int argc, char *argv[])
     cg.SetOperator(graph_hierarchy.GetParOperator(nlevels - 1));
     cg.SetPreconditioner(mg);
     report("Starting conjugate gradient solve");
-    const double solve_start = timings ? MPI_Wtime() : 0.0;
+    const double solve_start = MPI_Wtime();
     cg.Mult(B, X);
-    if (timings)
+    const double solve_end = MPI_Wtime();
+    const double elapsed[] = {solve_start - frontend_start, solve_start - setup_start,
+                              solve_end - solve_start};
+    double maxima[3];
+    MPI_Reduce(elapsed, maxima, 3, MPI_DOUBLE, MPI_MAX, 0, comm);
+    const real_t residual = RelativeResidual(*A, B, X, comm);
+    if (Mpi::Root())
     {
-        double elapsed[] = {solve_start - setup_start, MPI_Wtime() - solve_start, solve_start - frontend_start};
-        double maxima[3];
-        MPI_Reduce(elapsed, maxima, 3, MPI_DOUBLE, MPI_MAX, 0, comm);
-        const real_t residual = RelativeResidual(*A, B, X, comm);
-        if (Mpi::Root())
-        {
-            cout << "Input to CG (s) " << maxima[2] << '\n';
-            cout << "Multigrid setup (s) " << maxima[0] << "\nCG solve (s) " << maxima[1] << '\n';
-            cout << "Final relative residual " << residual << '\n';
-        }
+        cout << "Input to CG (s) " << maxima[0] << '\n';
+        cout << "Multigrid setup (s) " << maxima[1] << '\n';
+        cout << "CG solve (s) " << maxima[2] << '\n';
+        cout << "Final relative residual " << residual << '\n';
     }
 }

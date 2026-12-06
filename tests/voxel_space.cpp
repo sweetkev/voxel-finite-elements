@@ -182,8 +182,7 @@ void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
     DenseMatrix element;
     ref.ElementMatrix(space.Partition().h, space.Components() > 1, element);
     VoxelGraphHierarchy hierarchy(make_unique<VoxelGraph>(fes, cells, ref), essential,
-                                 levels, owners, ref, element, fine, false,
-                                 Coarsening::Graph, CoarseOperator::Galerkin, false);
+                                 levels, owners, ref, element, fine);
     auto check = [&](const char *name, const Vector &actual, const Vector &expected)
     {
         Vector error(actual);
@@ -250,7 +249,7 @@ void CheckRediscretization(const VoxelSpace &space, const VoxelReference &ref,
     Array<int> essential;
     auto graph = make_unique<VoxelGraph>(fes, part.cells, ref);
     VoxelGraphHierarchy hierarchy(make_unique<VoxelGraph>(fes, part.cells, ref),
-                                 essential, levels, owners, ref, element, fine, false,
+                                 essential, levels, owners, ref, element, fine,
                                  Coarsening::Naive, CoarseOperator::Rediscretized);
     double h = part.h;
     for (int level = levels-2; level >= 0; --level)
