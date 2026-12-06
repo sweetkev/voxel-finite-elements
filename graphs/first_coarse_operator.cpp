@@ -197,8 +197,9 @@ void FirstCoarseOperator::ApplyElements(const Vector &x, Vector &y, real_t scale
 void FirstCoarseOperator::Apply(const Vector &x, Vector &y, real_t scale, bool add) const
 {
     if (halo) { halo->Mult(x, ghost_x); }
-    // Specialize the hot Q1 elasticity kernel; larger H1 elements use the same layout.
+    // Specialize the eight-node 3D Q1 kernels for elasticity and Poisson.
     if (vdim == 3 && nodes_per_element == 8) { ApplyElements<3, 8>(x, y, scale, add); }
+    else if (vdim == 1 && nodes_per_element == 8) { ApplyElements<1, 8>(x, y, scale, add); }
     else if (vdim == 3) { ApplyElements<3, 0>(x, y, scale, add); }
     else if (vdim == 2) { ApplyElements<2, 0>(x, y, scale, add); }
     else { ApplyElements<1, 0>(x, y, scale, add); }

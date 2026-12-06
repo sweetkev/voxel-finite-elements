@@ -199,7 +199,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
         }
 #endif
         const double graph_end = MPI_Wtime();
-        const bool compact = i == nlevels-2 && reference_fes.GetVDim() > 1;
+        const bool compact = i == nlevels - 2;
         prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph, compact);
         if (constrained)
         {

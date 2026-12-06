@@ -119,10 +119,10 @@ the ownership directory.
 The first Galerkin level stores one element matrix per occupied-child pattern
 and one table index per graph component. Chebyshev applies this table directly.
 If this level is the bottom grid, BoomerAMG uses an assembled matrix. The finest
-elasticity transfer shares scalar interpolation stencils across displacement
-components. Deeper levels project dense element blocks and assemble true-DOF
-operators with HYPRE. Each rank sums contributions to a remote parent before
-sending the block to its owner.
+transfer uses compact interpolation stencils for both problems and shares them
+across displacement components in elasticity. Deeper levels project dense
+element blocks and assemble true-DOF operators with HYPRE. Each rank sums
+contributions to a remote parent before sending the block to its owner.
 
 For a four-part mesh on a Slurm GPU node, bind one visible GPU per rank:
 
