@@ -1,7 +1,7 @@
 #include "voxel_graph.hpp"
 #include "first_coarsening.hpp"
 #include "coarse_adjacency.hpp"
-#include "device_components.hpp"
+#include "components.hpp"
 #include "mfem.hpp"
 #include <unordered_map>
 #include <algorithm>
@@ -11,37 +11,6 @@ using namespace std;
 
 namespace
 {
-// Negative root entries store the component size.
-class DisjointSets
-{
-   vector<int> parent;
-public:
-   explicit DisjointSets(int size) : parent(size, -1) { }
-
-   int Root(int i)
-   {
-      int root = i;
-      while (parent[root] >= 0) { root = parent[root]; }
-      while (i != root)
-      {
-         const int next = parent[i];
-         parent[i] = root;
-         i = next;
-      }
-      return root;
-   }
-
-   void Join(int i, int j)
-   {
-      i = Root(i);
-      j = Root(j);
-      if (i == j) { return; }
-      if (parent[i] > parent[j]) { swap(i, j); }
-      parent[i] += parent[j];
-      parent[j] = i;
-   }
-};
-
 /** Removes diagonal entries (representing self-connections) from graph */
 Table RemoveSelfConnections(Table &graph)
 {
@@ -239,24 +208,18 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
    const int nranks = element_offsets.size() - 1;
    const int fine_level = coarse_level + 1;
    const int ne = graph.Size();
-   const bool device = Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
-   if (device && nranks == 1)
+   if (nranks == 1)
    {
       vector<CellIndex> parents;
       Table local, remote;
-      if (DeviceLocalQuotient(graph,off_rank_neighbors,Cells(),parents,fine_to_coarse_element_map,
-                              local,remote))
-      {
-         vector<int> offsets{0,int(parents.size())};
-         return VoxelGraph(comm,std::move(offsets),std::move(local),std::move(remote),
-                           std::move(parents),reference_fes);
-      }
+      BuildLocalQuotient(graph,off_rank_neighbors,Cells(),parents,fine_to_coarse_element_map,
+                         local,remote);
+      vector<int> offsets{0,int(parents.size())};
+      return VoxelGraph(comm,std::move(offsets),std::move(local),std::move(remote),
+                        std::move(parents),reference_fes);
    }
-   if (!device || nranks > 1)
-   {
-      graph.HostReadJ();
-      off_rank_neighbors.HostReadJ();
-   }
+   graph.HostReadJ();
+   off_rank_neighbors.HostReadJ();
 
    const int first = element_offsets[rank];
    struct Child
@@ -305,79 +268,38 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
       incoming.emplace(recv[pos], children.size());
       children.push_back({recv[pos], CellIndex(recv[pos+1], recv[pos+2], recv[pos+3]), pos});
    }
-   auto neighbors = [&](const Child &child, auto visit)
-   {
-      if (child.record < 0) { local_neighbors(child.global - first, visit); }
-      else
-      {
-         const int pos = child.record;
-         for (int k = 0; k < recv[pos + 4]; ++k) { visit(recv[pos + 5 + k]); }
-      }
-   };
    auto is_local = [&](int global) { return global >= first && global < first + ne; };
-   auto child_index = [&](int global)
-   {
-      if (is_local(global)) { return local_index[global - first]; }
-      const auto it = incoming.find(global);
-      return it == incoming.end() ? -1 : it->second;
-   };
-
    unordered_map<int, int> ghost_coarse;
    vector<CellIndex> coarse_element_to_cell;
    vector<int> fine_to_coarse(children.size());
-   Array<int> codes;
-   if (device)
+   Array<int> codes(children.size());
+   Array<CellCoordinates> cells(children.size());
+   auto collect_ghost = [&](int g)
    {
-      codes.SetSize(children.size());
-      Array<CellCoordinates> cells(children.size());
-      auto collect_ghost = [&](int g)
-      {
-         if (!is_local(g) && incoming.find(g) == incoming.end()) { ghost_coarse.emplace(g,-1); }
-      };
-      for (int i = 0; i < int(children.size()); ++i)
-      {
-         const auto &child = children[i];
-         cells[i] = child.cell.ijk;
-         codes[i] = child.record < 0 ? child.global-first : -1-child.record;
-         if (nranks == 1) { continue; }
-         if (child.record >= 0) { neighbors(child,collect_ghost); }
-         else
-         {
-            const int e = child.global-first;
-            for (int j = 0; j < off_rank_neighbors.RowSize(e); ++j)
-            { collect_ghost(off_rank_neighbors.GetRow(e)[j]); }
-         }
-      }
-      const int n = DeviceParentComponents(first,graph,off_rank_neighbors,codes,cells,
-                                           local_index,recv,incoming,fine_to_coarse);
-      coarse_element_to_cell.resize(n);
-      for (int i = 0; i < int(children.size()); ++i)
-      { coarse_element_to_cell[fine_to_coarse[i]] = children[i].cell; }
-   }
-   else
+      if (!is_local(g) && incoming.find(g) == incoming.end()) { ghost_coarse.emplace(g,-1); }
+   };
+   for (int i = 0; i < int(children.size()); ++i)
    {
-      DisjointSets components(children.size());
-      for (int i = 0; i < int(children.size()); ++i)
+      const auto &child = children[i];
+      cells[i] = child.cell.ijk;
+      codes[i] = child.record < 0 ? child.global-first : -1-child.record;
+      if (child.record >= 0)
       {
-         neighbors(children[i], [&](int global)
-         {
-            const int j = child_index(global);
-            if (j >= 0 && j < i && children[i].cell == children[j].cell) { components.Join(i,j); }
-            if (j < 0 && !is_local(global)) { ghost_coarse.emplace(global,-1); }
-         });
+         const int pos = child.record;
+         for (int j = 0; j < recv[pos+4]; ++j) { collect_ghost(recv[pos+5+j]); }
       }
-      vector<int> root_parent(children.size(),-1);
-      for (int i = 0; i < int(children.size()); ++i)
+      else
       {
-         int &parent = root_parent[components.Root(i)];
-         if (parent < 0)
-         {
-            parent = coarse_element_to_cell.size();
-            coarse_element_to_cell.push_back(children[i].cell);
-         }
-         fine_to_coarse[i] = parent;
+         const int e = child.global-first;
+         for (int j = 0; j < off_rank_neighbors.RowSize(e); ++j)
+         { collect_ghost(off_rank_neighbors.GetRow(e)[j]); }
       }
    }
+   const int n = LabelParentComponents(first,graph,off_rank_neighbors,codes,cells,
+                                       local_index,recv,incoming,fine_to_coarse);
+   coarse_element_to_cell.resize(n);
+   for (int i = 0; i < int(children.size()); ++i)
+   { coarse_element_to_cell[fine_to_coarse[i]] = children[i].cell; }
    const int coarse_ne = coarse_element_to_cell.size();
    vector<int> coarse_offsets = RankOffsets(comm, coarse_ne);
    const int coarse_offset = coarse_offsets[rank];
@@ -436,60 +358,16 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
    }
    queries.clear();
 
-   if (device)
+   vector<pair<int,int>> ghost_parents(ghost_coarse.begin(), ghost_coarse.end());
+   for (const auto &[global, index] : incoming)
    {
-      vector<pair<int,int>> ghost_parents(ghost_coarse.begin(), ghost_coarse.end());
-      for (const auto &[global, index] : incoming)
-      {
-         ghost_parents.emplace_back(global, coarse_offset + fine_to_coarse[index]);
-      }
-      Table local, remote;
-      Array<int> parent_map(fine_to_coarse_element_map.data(),ne);
-      if (BuildDeviceAdjacency(first, coarse_offset, graph, off_rank_neighbors, parent_children,
-                               codes, parent_map, recv, ghost_parents, local, remote))
-      {
-         return VoxelGraph(comm, std::move(coarse_offsets), std::move(local), std::move(remote),
-                           std::move(coarse_element_to_cell), reference_fes);
-      }
+      ghost_parents.emplace_back(global, coarse_offset + fine_to_coarse[index]);
    }
-
-   graph.HostReadJ();
-   off_rank_neighbors.HostReadJ();
-   // Traverse the children of one parent at a time, keeping only distinct
-   // coarse neighbors in each adjacency row.
-   Array<Connection> local_edges, off_rank_edges;
-   vector<int> row;
-   for (int parent = 0; parent < coarse_ne; ++parent)
-   {
-      row.clear();
-      for (int k = 0; k < parent_children.RowSize(parent); ++k)
-      {
-         neighbors(children[parent_children.GetRow(parent)[k]], [&](int global)
-         {
-            int other;
-            if (is_local(global)) { other = fine_to_coarse_element_map[global - first]; }
-            else
-            {
-               const auto it = incoming.find(global);
-               other = it == incoming.end() ? ghost_coarse.at(global)
-                                            : coarse_offset + fine_to_coarse[it->second];
-            }
-            if (other != coarse_offset + parent) { row.push_back(other); }
-         });
-      }
-      sort(row.begin(), row.end());
-      row.erase(unique(row.begin(), row.end()), row.end());
-      for (int other : row)
-      {
-         const int local = other - coarse_offset;
-         if (local >= 0 && local < coarse_ne) { local_edges.Append(Connection(parent, local)); }
-         else { off_rank_edges.Append(Connection(parent, other)); }
-      }
-   }
-
-   return VoxelGraph(comm, std::move(coarse_offsets),
-                     Table(coarse_ne, local_edges),
-                     Table(coarse_ne, off_rank_edges),
+   Table local, remote;
+   Array<int> parent_map(fine_to_coarse_element_map.data(),ne);
+   BuildCoarseAdjacency(first, coarse_offset, graph, off_rank_neighbors, parent_children,
+                        codes, parent_map, recv, ghost_parents, local, remote);
+   return VoxelGraph(comm, std::move(coarse_offsets), std::move(local), std::move(remote),
                      std::move(coarse_element_to_cell), reference_fes);
 }
 
@@ -561,48 +439,10 @@ VoxelGraph::VoxelGraph(MPI_Comm comm_, vector<int> element_offsets_,
     MPI_Comm_rank(comm, &rank);
     graph.Swap(graph_);
     off_rank_neighbors.Swap(off_rank_neighbors_);
-    CreateReferenceDofMap();
-    if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
-    {
-        num_local_dofs = DeviceLocalDofs(graph,Cells(),reference_fes.Dimension(),
-                                         local_to_neighbor_dof_map,broken_to_local_dof);
-    }
-    else { CreateBrokenToLocalDofMap(); }
-    NumberTrueDofs();
-}
-
-void VoxelGraph::CreateReferenceDofMap()
-{
     reference_fes.NeighborDofs(local_to_neighbor_dof_map);
-}
-
-void VoxelGraph::CreateBrokenToLocalDofMap()
-{
-    const int dofs_per_elem = reference_fes.Dofs();
-    const int ne = graph.Size();
-    const int nbdofs = dofs_per_elem * ne;
-    DisjointSets components(nbdofs);
-    for (int e = 0; e < ne; ++e)
-    {
-        for (int k = 0; k < graph.RowSize(e); ++k)
-        {
-            const int neighbor = graph.GetRow(e)[k];
-            if (neighbor >= e) { continue; }
-            for (int i = 0; i < dofs_per_elem; ++i)
-            {
-                const int j = GetNeighborDof(e, i, neighbor);
-                if (j >= 0) { components.Join(e * dofs_per_elem + i, neighbor * dofs_per_elem + j); }
-            }
-        }
-    }
-
-    broken_to_local_dof.assign(nbdofs, -1);
-    for (int i = 0; i < nbdofs; ++i)
-    {
-        int &dof = broken_to_local_dof[components.Root(i)];
-        if (dof < 0) { dof = num_local_dofs++; }
-        broken_to_local_dof[i] = dof;
-    }
+    num_local_dofs = LabelLocalDofs(graph,Cells(),reference_fes.Dimension(),
+                                   local_to_neighbor_dof_map,broken_to_local_dof);
+    NumberTrueDofs();
 }
 
 void VoxelGraph::PropagateSharedLabels(vector<int> &label) const

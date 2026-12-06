@@ -58,27 +58,60 @@ struct ChildNeighborhood
     }
 };
 
-MFEM_HOST_DEVICE bool Insert(int other, int *hash, int capacity)
+// Typical rows fit in one thread's small hash table. Wide rows can occur
+// when neighboring cells contain many disconnected components. Enumerate
+// their occupied 64-ID ranges without allocating scratch proportional to
+// the number of fine edges. Both passes use exactly the same deduplication.
+template <typename Emit>
+MFEM_HOST_DEVICE void DistinctNeighbors(const ChildNeighborhood &rows, int p, int self,
+                                        Emit emit)
 {
-    int k = unsigned(other)%capacity;
-    while (hash[k] >= 0 && hash[k] != other) { if (++k == capacity) { k = 0; } }
-    if (hash[k] >= 0) { return false; }
-    hash[k] = other;
-    return true;
+    int hash[slots], count = 0;
+    for (int i = 0; i < slots; ++i) { hash[i] = -1; }
+    rows.VisitRow(p, [&](int other)
+    {
+        if (other == self) { return true; }
+        int k = other % slots;
+        while (hash[k] >= 0 && hash[k] != other) { k = (k+1) % slots; }
+        if (hash[k] < 0) { hash[k] = other; ++count; }
+        return count < slots;
+    });
+    if (count < slots)
+    {
+        for (int id : hash) { if (id >= 0) { emit(id); } }
+        return;
+    }
+
+    constexpr int end = std::numeric_limits<int>::max();
+    int bucket = 0;
+    while (bucket != end)
+    {
+        uint64_t mask = 0;
+        int next = end;
+        rows.VisitRow(p, [&](int other)
+        {
+            if (other == self) { return true; }
+            const int k = other / 64;
+            if (k == bucket) { mask |= uint64_t(1) << (other % 64); }
+            else if (k > bucket && k < next) { next = k; }
+            return true;
+        });
+        for (int bit = 0; mask; ++bit, mask >>= 1)
+        {
+            if (mask & 1) { emit(bucket*64 + bit); }
+        }
+        bucket = next;
+    }
 }
 }
 
-bool BuildDeviceAdjacency(int first_fine, int first_coarse,
+void BuildCoarseAdjacency(int first_fine, int first_coarse,
     const Table &fine, const Table &off_rank, const Table &children,
     const Array<int> &child_codes, const Array<int> &parents,
     const std::vector<int> &received, std::vector<std::pair<int,int>> &ghost_parents,
     Table &local, Table &remote)
 {
     const int ne = children.Size();
-    size_t free = 0, total = 0;
-    Device::DeviceMem(&free,&total);
-    const bool small_rows = ne <= std::numeric_limits<int>::max()/slots &&
-                            size_t(ne)*slots*sizeof(int) <= free/2;
     std::sort(ghost_parents.begin(), ghost_parents.end());
     Array<int> keys(ghost_parents.size()), values(ghost_parents.size());
     for (int i = 0; i < keys.Size(); ++i)
@@ -93,88 +126,20 @@ bool BuildDeviceAdjacency(int first_fine, int first_coarse,
     const auto fi = fine.ReadI(), fj = fine.ReadJ(), oi = off_rank.ReadI(), oj = off_rank.ReadJ();
     const int *incoming = records.Read();
     const ChildNeighborhood rows{lookup,ci,cj,code,fi,fj,oi,oj,incoming};
-    Array<int> neighbors(small_rows ? ne*slots : 0), local_counts(ne+1), remote_counts(ne+1);
-    int *distinct = neighbors.Write(), *lc = local_counts.Write(), *rc = remote_counts.Write();
-    Array<int> overflow(1);
-    overflow[0] = 0;
-    int *failed = overflow.ReadWrite();
+    Array<int> local_counts(ne+1), remote_counts(ne+1);
+    auto lc = local_counts.Write(), rc = remote_counts.Write();
     mfem::forall(ne+1, [=] MFEM_HOST_DEVICE(int p)
     {
         if (p == ne) { lc[0] = rc[0] = 0; return; }
-        if (!small_rows) { lc[p+1] = -1; return; }
-        int hash[slots], size = 0;
-        for (int i = 0; i < slots; ++i) { hash[i] = -1; }
-        rows.VisitRow(p,[&](int other)
+        int nl = 0, nr = 0;
+        DistinctNeighbors(rows,p,first_coarse+p,[&](int id)
         {
-            if (other != first_coarse+p && Insert(other,hash,slots)) { ++size; }
-            return size < slots;
+            if (id >= first_coarse && id < first_coarse+ne) { ++nl; }
+            else { ++nr; }
         });
-        if (size == slots) { AtomicAdd(*failed,1); lc[p+1] = -1; return; }
-        int count = 0, nlocal = 0;
-        for (int i = 0; i < slots; ++i)
-        {
-            const int other = hash[i];
-            if (other < 0) { continue; }
-            int j = count++;
-            while (j > 0 && hash[j-1] > other) { hash[j] = hash[j-1]; --j; }
-            hash[j] = other;
-            nlocal += other >= first_coarse && other < first_coarse+ne;
-        }
-        for (int i = 0; i < count; ++i) { distinct[p*slots+i] = hash[i]; }
-        lc[p+1] = nlocal;
-        rc[p+1] = size-nlocal;
+        lc[p+1] = nl;
+        rc[p+1] = nr;
     });
-
-    // Several disconnected components can occupy each neighboring voxel.
-    // Allocate larger hash rows only where the fixed-size fast path overflowed.
-    Array<int64_t> wide_offsets;
-    Array<int> wide_entries;
-    if (!small_rows || overflow.HostRead()[0])
-    {
-        wide_offsets.SetSize(ne+1);
-        auto offsets = wide_offsets.Write();
-        mfem::forall(ne+1,[=] MFEM_HOST_DEVICE(int p)
-        {
-            if (p == ne) { offsets[0] = 0; return; }
-            int64_t count = 0;
-            if (lc[p+1] < 0)
-            {
-                rows.VisitRow(p,[&](int other) { count += other != first_coarse+p; return true; });
-            }
-            offsets[p+1] = count;
-        });
-        InclusiveScan(true,offsets,offsets,ne+1);
-        Array<int64_t> required(1);
-        auto capacity = required.Write();
-        mfem::forall(1,[=] MFEM_HOST_DEVICE(int) { *capacity = offsets[ne]; });
-        const auto n = required.HostRead()[0];
-        Device::DeviceMem(&free,&total);
-        if (n > std::numeric_limits<int>::max() || size_t(n)*sizeof(int) > free/2) { return false; }
-        wide_entries.SetSize(n);
-        auto entries = wide_entries.Write();
-        mfem::forall(ne,[=] MFEM_HOST_DEVICE(int p)
-        {
-            if (lc[p+1] >= 0) { return; }
-            const int cap = offsets[p+1]-offsets[p];
-            int nl = 0, nr = 0;
-            if (cap)
-            {
-                int *hash = entries+offsets[p];
-                for (int i = 0; i < cap; ++i) { hash[i] = -1; }
-                rows.VisitRow(p,[&](int other)
-                {
-                    if (other != first_coarse+p && Insert(other,hash,cap))
-                    {
-                        if (other >= first_coarse && other < first_coarse+ne) { ++nl; }
-                        else { ++nr; }
-                    }
-                    return true;
-                });
-            }
-            lc[p+1] = nl;
-            rc[p+1] = nr;
-        });
-    }
     InclusiveScan(true, lc, lc, ne+1);
     InclusiveScan(true, rc, rc, ne+1);
     const int *li = local_counts.HostRead(), *ri = remote_counts.HostRead();
@@ -183,20 +148,13 @@ bool BuildDeviceAdjacency(int first_fine, int first_coarse,
     std::copy_n(li, ne+1, local.HostWriteI());
     std::copy_n(ri, ne+1, remote.HostWriteI());
     int *lj = local.WriteJ(), *rj = remote.WriteJ();
-    const auto wide = wide_offsets.Read();
-    const auto entries = wide_entries.Read();
     mfem::forall(ne, [=] MFEM_HOST_DEVICE(int p)
     {
         int l = lc[p], r = rc[p];
-        const bool use_wide = wide && wide[p+1] != wide[p];
-        const int count = use_wide ? int(wide[p+1]-wide[p]) : lc[p+1]-l + rc[p+1]-r;
-        for (int j = 0; j < count; ++j)
+        DistinctNeighbors(rows,p,first_coarse+p,[&](int id)
         {
-            const int other = use_wide ? entries[wide[p]+j] : distinct[p*slots+j];
-            if (other < 0) { continue; }
-            if (other >= first_coarse && other < first_coarse+ne) { lj[l++] = other-first_coarse; }
-            else { rj[r++] = other; }
-        }
+            if (id >= first_coarse && id < first_coarse+ne) { lj[l++] = id-first_coarse; }
+            else { rj[r++] = id; }
+        });
     });
-    return true;
 }

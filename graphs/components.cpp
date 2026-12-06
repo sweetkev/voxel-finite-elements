@@ -1,4 +1,5 @@
-#include "device_components.hpp"
+#include "components.hpp"
+#include "atomic.hpp"
 #include "coarse_adjacency.hpp"
 #include "general/scan.hpp"
 #include "general/forall.hpp"
@@ -12,34 +13,16 @@ namespace
 {
 // Parents always decrease. Compare-and-swap only links a root, so concurrent
 // edges cannot detach a subtree. Path splitting shortens contended chains.
-struct DeviceSets
+struct DisjointSets
 {
     int *parent;
-    MFEM_HOST_DEVICE int Load(int i) const
-    {
-#ifdef MFEM_DEVICE_COMPILE
-        return atomicAdd(parent+i,0);
-#else
-        return parent[i];
-#endif
-    }
-    MFEM_HOST_DEVICE int Replace(int i, int expected, int value) const
-    {
-#ifdef MFEM_DEVICE_COMPILE
-        return atomicCAS(parent+i,expected,value);
-#else
-        const int old = parent[i];
-        if (old == expected) { parent[i] = value; }
-        return old;
-#endif
-    }
     MFEM_HOST_DEVICE int Root(int i) const
     {
-        int p = Load(i);
+        int p = voxel::Load(parent[i]);
         while (i != p)
         {
-            const int next = Load(p);
-            if (next != p) { Replace(i,p,next); }
+            const int next = voxel::Load(parent[p]);
+            if (next != p) { voxel::CompareExchange(parent[i],p,next); }
             i = p;
             p = next;
         }
@@ -53,12 +36,12 @@ struct DeviceSets
             j = Root(j);
             if (i == j) { return; }
             const int hi = i > j ? i : j, lo = i > j ? j : i;
-            if (Replace(hi,hi,lo) == hi) { return; }
+            if (voxel::CompareExchange(parent[hi],hi,lo) == hi) { return; }
         }
     }
 };
 
-DeviceSets Initialize(Array<int> &roots)
+DisjointSets Initialize(Array<int> &roots)
 {
     auto p = roots.Write();
     mfem::forall(roots.Size(),[=] MFEM_HOST_DEVICE(int i) { p[i] = i; });
@@ -114,7 +97,7 @@ struct ChildLookup
 
 struct ChildEdges
 {
-    DeviceSets sets;
+    DisjointSets sets;
     const CellCoordinates *cells;
     MFEM_HOST_DEVICE void Edge(int i, int j) const
     {
@@ -123,7 +106,7 @@ struct ChildEdges
 };
 }
 
-int DeviceParentComponents(int first, const Table &local, const Table &remote,
+int LabelParentComponents(int first, const Table &local, const Table &remote,
                            const Array<int> &codes, const Array<CellCoordinates> &cells,
                            const vector<int> &local_index, const vector<int> &received,
                            const unordered_map<int,int> &incoming, vector<int> &labels)
@@ -156,7 +139,7 @@ int DeviceParentComponents(int first, const Table &local, const Table &remote,
     return HostLabels(roots,labels);
 }
 
-int DeviceLocalDofs(const Table &graph, const vector<CellIndex> &cells, int dim,
+int LabelLocalDofs(const Table &graph, const vector<CellIndex> &cells, int dim,
                     const DenseMatrix &neighbor_dofs, vector<int> &broken_to_local)
 {
     const int nd = neighbor_dofs.Height(), ne = graph.Size();
@@ -184,7 +167,7 @@ int DeviceLocalDofs(const Table &graph, const vector<CellIndex> &cells, int dim,
     return HostLabels(roots,broken_to_local);
 }
 
-bool DeviceLocalQuotient(const Table &graph, const Table &remote, const vector<CellIndex> &cells,
+void BuildLocalQuotient(const Table &graph, const Table &remote, const vector<CellIndex> &cells,
                          vector<CellIndex> &coarse_cells, vector<int> &parents,
                          Table &local_out, Table &remote_out)
 {
@@ -224,11 +207,9 @@ bool DeviceLocalQuotient(const Table &graph, const Table &remote, const vector<C
     { children_j[AtomicAdd(next[parent[i]],1)] = i; });
     Array<int> codes;
     vector<pair<int,int>> ghosts;
-    if (!BuildDeviceAdjacency(0,0,graph,remote,children,codes,labels,{},ghosts,local_out,remote_out))
-    { return false; }
+    BuildCoarseAdjacency(0,0,graph,remote,children,codes,labels,{},ghosts,local_out,remote_out);
     labels.HostRead();
     const auto host = positions.HostRead();
     coarse_cells.resize(np);
     for (int i = 0; i < np; ++i) { coarse_cells[i] = CellIndex(host[i]); }
-    return true;
 }

@@ -32,6 +32,3 @@ struct VoxelLattice
 // Inclusive compact numbering of nonempty slots; empty slots carry the
 // previous number. Returns the total without transferring the entire scan.
 int NumberOccupied(const mfem::Array<int> &masks, mfem::Array<int> &numbers);
-
-// Maximum scratch allocation for an optional dense representation.
-size_t WorkspaceBudget();

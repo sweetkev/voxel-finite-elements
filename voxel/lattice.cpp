@@ -7,7 +7,7 @@
 
 using namespace mfem;
 
-size_t WorkspaceBudget()
+static size_t WorkspaceBudget()
 {
     if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
     {

@@ -124,30 +124,31 @@ static void CheckWideAdjacency()
         edges.Append(Connection(0,i));
         edges.Append(Connection(i,0));
     }
+    edges.Append(Connection(0,0));
     edges.Sort();
     imports.Append(Connection(0,n));
+    imports.Append(Connection(0,n+1));
     Table fine(n,edges), remote(n,imports), children;
     children.SetDims(n,n);
     for (int i = 0; i < n; ++i) { children.GetI()[i] = i; children.GetJ()[i] = i; }
     children.GetI()[n] = n;
     Array<int> labels(n), codes;
     for (int i = 0; i < n; ++i) { labels[i] = i; }
-    vector<pair<int,int>> ghost{{n,n}};
+    const int remote_parent = 1000000;
+    vector<pair<int,int>> ghost{{n,remote_parent},{n+1,remote_parent}};
     Table a,b;
-    MFEM_VERIFY(BuildDeviceAdjacency(0,0,fine,remote,children,codes,labels,{},ghost,a,b),
-                "Failed wide GPU adjacency");
+    BuildCoarseAdjacency(0,0,fine,remote,children,codes,labels,{},ghost,a,b);
     a.HostReadJ();
     b.HostReadJ();
     set<int> neighbors(a.GetRow(0),a.GetRow(0)+a.RowSize(0));
-    MFEM_VERIFY(neighbors.size() == n-1 && *neighbors.begin() == 1 &&
-                *neighbors.rbegin() == n-1 && b.RowSize(0) == 1 && b.GetRow(0)[0] == n,
-                "Wide GPU row lost an edge");
+    MFEM_VERIFY(a.RowSize(0) == n-1 && neighbors.size() == n-1 && *neighbors.begin() == 1 &&
+                *neighbors.rbegin() == n-1 && b.RowSize(0) == 1 && b.GetRow(0)[0] == remote_parent,
+                "Wide quotient row lost an edge");
 }
 
 void CheckGraphHierarchy(int dim, bool sparse)
 {
-    if (dim == 2 && !sparse && Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
-    { CheckWideAdjacency(); }
+    if (dim == 2 && !sparse) { CheckWideAdjacency(); }
     const auto comm = MPI_COMM_WORLD;
     const int ranks = Mpi::WorldSize(), rank = Mpi::WorldRank(), nc = 1 << dim;
     VoxelPartition p;

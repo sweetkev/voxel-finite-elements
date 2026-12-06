@@ -150,14 +150,6 @@ private:
     // with a local element. Collective.
     void FindOffRankNeighbors(const ParFiniteElementSpace &pfes);
 
-    // Creates the matrix whose ith row represents a local dof number
-    // and jth column represents a reference element in the reference mesh.
-    void CreateReferenceDofMap();
-    
-    // Identifies broken dofs shared between neighboring local elements, then
-    // builds broken_to_local_dof and sets num_local_dofs.
-    void CreateBrokenToLocalDofMap();
-
     // Propagate minimum labels across shared dofs until every rank agrees.
     void PropagateSharedLabels(vector<int> &label) const;
 
@@ -178,13 +170,6 @@ private:
     // Returns the local dof number on neighbor element that corresponds
     // to the local dof number e_dof on element e. If the dof is not shared
     // between elements, returns -1
-    int GetNeighborDof(int e, int e_dof, int neighbor) const
-    {
-        return GetNeighborDof(element_to_cell[e], e_dof,
-                              element_to_cell[neighbor]);
-    }
-
-    // Same as above, for elements in grid cells e_cell and neighbor_cell.
     int GetNeighborDof(const CellIndex &e_cell, int e_dof,
                        const CellIndex &neighbor_cell) const;
 };
