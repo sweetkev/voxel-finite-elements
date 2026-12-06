@@ -33,13 +33,5 @@ struct VoxelLattice
 // previous number. Returns the total without transferring the entire scan.
 int NumberOccupied(const mfem::Array<int> &masks, mfem::Array<int> &numbers);
 
-MFEM_HOST_DEVICE inline int SetMaskBits(int &mask, int bits)
-{
-#ifdef MFEM_DEVICE_COMPILE
-    return atomicOr(&mask,bits);
-#else
-    int old = mask;
-    mask |= bits;
-    return old;
-#endif
-}
+// Maximum scratch allocation for an optional dense representation.
+size_t WorkspaceBudget();

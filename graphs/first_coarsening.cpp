@@ -1,5 +1,6 @@
 #include "first_coarsening.hpp"
-#include "device_lattice.hpp"
+#include "lattice.hpp"
+#include "atomic.hpp"
 #include "exchange.hpp"
 #include "general/forall.hpp"
 #include "general/scan.hpp"
@@ -148,7 +149,7 @@ bool BuildFirstVoxelGraph(const VoxelSpace &space, vector<int> &offsets, vector<
     {
         const auto x = positions[e];
         const int bits = (x[0]&1) + 2*(x[1]&1) + 4*(x[2]&1);
-        SetMaskBits(mask[box.Index(ParentCell(x))],1 << CornerBits(bits));
+        voxel::FetchOr(mask[box.Index(ParentCell(x))],1 << CornerBits(bits));
     });
 
     vector<int> boxes(6*ranks);
@@ -172,12 +173,8 @@ bool BuildFirstVoxelGraph(const VoxelSpace &space, vector<int> &offsets, vector<
         mfem::forall(updates.Size(),[=] MFEM_HOST_DEVICE(int i)
         {
             const auto u = records[i];
-            SetMaskBits(mask[u.slot],u.value);
-#ifdef MFEM_DEVICE_COMPILE
-            atomicMin(owner+u.slot,u.sender);
-#else
-            owner[u.slot] = std::min(owner[u.slot],u.sender);
-#endif
+            voxel::FetchOr(mask[u.slot],u.value);
+            voxel::AtomicMin(owner[u.slot],u.sender);
         });
         Array<int> owned_flags(box.size);
         auto flags = owned_flags.Write();

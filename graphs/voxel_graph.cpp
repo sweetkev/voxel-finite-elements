@@ -224,7 +224,7 @@ void VoxelGraph::FindOffRankNeighbors(const ParFiniteElementSpace &pfes)
 VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
                                     int coarse_level)
 {
-   if (space && Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
+   if (space)
    {
       vector<int> offsets;
       vector<CellIndex> cells;

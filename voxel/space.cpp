@@ -1,5 +1,6 @@
 #include "space.hpp"
-#include "device_lattice.hpp"
+#include "lattice.hpp"
+#include "atomic.hpp"
 #include "exchange.hpp"
 #include "halo.hpp"
 #include "general/forall.hpp"
@@ -140,11 +141,16 @@ const HYPRE_BigInt *VoxelSpace::TruePartition() const
 
 // The MFEM adapter keeps native vertex numbering. Binary partitions compact
 // occupied lattice vertices. Only shared-node reconciliation needs coordinates.
-static bool BuildDeviceNodes(const VoxelPartition &part, int native_nodes, const int bounds[6],
+static bool BuildLatticeNodes(const VoxelPartition &part, int native_nodes, const int bounds[6],
                              Array<int> &corners, Array<unsigned char> &multiplicity,
                              vector<unsigned char> &star, vector<CellIndex> &keys, bool need_keys)
 {
     const int ne = part.cells.size(), nc = 1 << part.dim;
+    if (ne == 0)
+    {
+        MFEM_VERIFY(native_nodes <= 0, "Empty partition has unused Q1 vertices");
+        return true;
+    }
     VoxelLattice box(bounds, ne);
     const bool native = native_nodes >= 0;
     if (!native && !box.size) { return false; }
@@ -166,7 +172,7 @@ static bool BuildDeviceNodes(const VoxelPartition &part, int native_nodes, const
             for (int d = 0; d < 3; ++d) { x[d] += (bits >> d)&1; }
             const int slot = native ? map[k] : box.Index(x);
             const int bit = 1 << bits;
-            if (SetMaskBits(m[slot],bit) & bit) { SetMaskBits(*error,1); }
+            if (voxel::FetchOr(m[slot],bit) & bit) { voxel::FetchOr(*error,1); }
             if (!native) { map[k] = slot; }
         }
     });
@@ -186,7 +192,7 @@ static bool BuildDeviceNodes(const VoxelPartition &part, int native_nodes, const
             for (unsigned v = mask; v; v &= v-1) { ++n; }
             counts[node] = n;
         }
-        else if (native) { SetMaskBits(*error,2); }
+        else if (native) { voxel::FetchOr(*error,2); }
     });
     Array<CellCoordinates> coordinates(need_keys ? nodes : 0);
     if (!native || need_keys)
@@ -243,12 +249,9 @@ void VoxelSpace::Build(const ParFiniteElementSpace *fes)
             bounds[d+3] = max(bounds[d+3],cell[d]+(d < dim));
         }
     }
-    const bool device_nodes = ne && Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK) &&
-                              BuildDeviceNodes(part, fes ? fes->GetNDofs() : -1, bounds, corners,
-                                               multiplicity, star, keys, ranks > 1);
-    if (!device_nodes)
+    if (!BuildLatticeNodes(part, fes ? fes->GetNDofs() : -1, bounds, corners,
+                           multiplicity, star, keys, ranks > 1))
     {
-        if (fes) { star.resize(fes->GetNDofs()); }
         NodeIndex lookup(dim);
         for (int e = 0; e < ne; ++e)
         {
@@ -257,17 +260,8 @@ void VoxelSpace::Build(const ParFiniteElementSpace *fes)
                 int bits = CornerBits(j);
                 CellIndex key = part.cells[e];
                 for (int d = 0; d < dim; ++d) { key[d] += (bits >> d)&1; }
-                int node;
-                if (fes)
-                {
-                    node = corners[e*nc+j]; // canonical corner to MFEM Q1 local node
-                }
-                else
-                {
-                    int &id = lookup.At(key);
-                    if (id == -1) { id = star.size(); star.push_back(0); }
-                    node = id;
-                }
+                int &node = lookup.At(key);
+                if (node == -1) { node = star.size(); star.push_back(0); }
                 MFEM_VERIFY(!(star[node] & (1 << bits)), "Duplicate occupied cell");
                 star[node] |= 1 << bits;
                 corners[e*nc+j] = node;
@@ -278,10 +272,6 @@ void VoxelSpace::Build(const ParFiniteElementSpace *fes)
                 }
             }
         }
-    }
-    MFEM_VERIFY(star.size() <= size_t(INT_MAX/vdim), "Too many local vector DOFs");
-    if (!device_nodes)
-    {
         multiplicity.SetSize(star.size());
         for (int i = 0; i < Nodes(); ++i)
         {
@@ -289,6 +279,8 @@ void VoxelSpace::Build(const ParFiniteElementSpace *fes)
             MFEM_VERIFY(multiplicity[i], "Unused Q1 vertex");
         }
     }
+
+    MFEM_VERIFY(star.size() <= size_t(INT_MAX/vdim), "Too many local vector DOFs");
 
     // Only incomplete vertex stars can touch another partition. Exchange their
     // integer coordinates with ranks whose closed vertex bounding box overlaps.

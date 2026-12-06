@@ -1,6 +1,6 @@
 #pragma once
 
-#include "device_lattice.hpp"
+#include "lattice.hpp"
 #include <unordered_map>
 
 // Child codes identify local fine rows or complemented offsets in the received
