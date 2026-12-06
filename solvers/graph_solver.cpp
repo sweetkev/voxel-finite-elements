@@ -74,7 +74,7 @@ int main(int argc, char *argv[])
     args.AddOption(&frontend, "-fe", "--frontend", "Fine space input: mfem or voxel (partitioned binary Q1).");
     args.AddOption(&rhs, "-rhs", "--rhs", "Domain load assembly: mfem, voxel or auto (use input frontend).");
     args.AddOption(&boundary_attribute, "-ba", "--boundary-attribute", "Dirichlet face label (0 for the whole boundary).");
-    args.AddOption(&device_config, "-d", "--device", "MFEM device configuration (cpu or cuda).");
+    args.AddOption(&device_config, "-d", "--device", "MFEM device configuration (cpu, omp or cuda).");
     args.AddOption(&prefix, "-m", "--mesh", "Mesh prefix");
     args.AddOption(&prefix, "-pm", "--partitioned-mesh", "Prefix of rank-numbered MFEM mesh files.");
     args.AddOption(&coarsening, "-c", "--coarsening", "Coarsening method: graph or naive.");

@@ -30,7 +30,7 @@ private:
     const VoxelSpace *space = nullptr;
     const mfem::ParFiniteElementSpace *fes = nullptr;
     const mfem::ElementRestrictionOperator *restriction = nullptr;
-    const mfem::ElementRestriction *device_restriction = nullptr;
+    const mfem::ElementRestriction *nodal_restriction = nullptr;
     mfem::DenseMatrix element_matrix;
     mutable mfem::Vector broken_x, broken_y;
 };

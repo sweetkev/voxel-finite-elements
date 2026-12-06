@@ -101,31 +101,29 @@ srun -n 4 ./build/voxel_space_test "$work/check" cpu
 
 ## Solver backend
 
-Select the MFEM backend with `-d cpu` (the default) or `-d cuda` in
-`graph_solver`. The short boundary-condition flags are `-dbc` for Dirichlet
-and `-n` for Neumann. CUDA runs the fine voxel operator, diagonal, and load
-assembly on the GPU. The fine H1 operator gathers local DOFs, applies the
-element matrix, and sums directly into the output vector. The finest elasticity
-prolongation and its transpose share scalar interpolation stencils across all
-displacement components and exchange only the required ghost values. CUDA
-also builds the remaining prolongation matrices.
+Select the MFEM backend with `-d cpu` (the default), `-d omp` in an
+OpenMP build, or `-d cuda`. The boundary-condition flags are `-dbc` for
+Dirichlet and `-n` for Neumann. All three backends use the same kernels for
+voxel setup, fine operator application, diagonal and load assembly, and graph
+multigrid. When an MFEM space supplies a nodal gather map, the fine operator
+uses it directly. Other restrictions use MFEM's gather and transpose.
 
-For Q1 voxel spaces, CUDA identifies vertices and builds the element-to-vertex
-map from lattice occupancy. For compact partitions the first graph coarsening
-uses child occupancy masks to find neighboring parents directly. Sparse bounding
-boxes use the general graph path. At subsequent levels the GPU finds connected
-components within each parent cell, builds their adjacency, and identifies
-shared local DOFs. MPI exchanges for partition interfaces and distributed DOF
-numbering are staged on the host. Single-rank runs skip the ownership directory.
+For Q1 voxel spaces, lattice occupancy identifies vertices and builds the
+element-to-vertex map. The first graph coarsening uses child occupancy masks
+to find neighboring parents directly when the partition fits a compact box.
+Sparse partitions can use tiled vertex indexing and general graph coarsening.
+The general coarsener finds connected components in each parent cell, builds
+their adjacency, and identifies shared local DOFs. MPI exchanges for partition
+interfaces and distributed numbering use host buffers. Single-rank runs skip
+the ownership directory.
 
-On the first Galerkin level below the finest, CUDA stores one element matrix
-per occupied-child pattern and one table index per graph component. Chebyshev
-uses this table directly. Gauss–Seidel and the bottom solver also require an
-assembled matrix. To build the next level, the GPU projects each distinct
-pattern at each child position once. Deeper levels project dense element
-blocks on the GPU. Each rank sums contributions to a remote parent before
-staging its block on the host for MPI. HYPRE assembles the resulting true-DOF
-operators using its configured backend.
+The first Galerkin level stores one element matrix per occupied-child pattern
+and one table index per graph component. Chebyshev applies this table directly.
+Gauss–Seidel and the bottom solver also require an assembled matrix. The finest
+elasticity transfer shares scalar interpolation stencils across displacement
+components. Deeper levels project dense element blocks and assemble true-DOF
+operators with HYPRE. Each rank sums contributions to a remote parent before
+sending the block to its owner.
 
 For a four-part mesh on a Slurm GPU node, bind one visible GPU per rank:
 

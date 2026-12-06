@@ -7,10 +7,9 @@ using namespace mfem;
 VoxelOperator::VoxelOperator(const ParBilinearForm &form)
     : Operator(form.Height()), fes(form.ParFESpace()),
       restriction(fes->GetElementRestriction(ElementDofOrdering::NATIVE)),
-      device_restriction(Device::Allows(Backend::DEVICE_MASK)
-                         ? dynamic_cast<const ElementRestriction*>(restriction) : nullptr)
+      nodal_restriction(dynamic_cast<const ElementRestriction*>(restriction))
 {
-    if (!device_restriction)
+    if (!nodal_restriction)
     {
         broken_x.SetSize(restriction->Height(), Device::GetDeviceMemoryType());
         broken_y.SetSize(restriction->Height(), Device::GetDeviceMemoryType());
@@ -89,7 +88,7 @@ void VoxelOperator::Mult(const Vector &x, Vector &y) const
 {
     const int n = element_matrix.Width();
     const auto matrix = element_matrix.Read();
-    if (space || device_restriction)
+    if (space || nodal_restriction)
     {
         if (&x == &y)
         {
@@ -100,7 +99,7 @@ void VoxelOperator::Mult(const Vector &x, Vector &y) const
         const int vd = space ? space->Components() : fes->GetVDim();
         const int ne = space ? int(space->Partition().cells.size()) : fes->GetNE();
         const bool interleaved = space || fes->GetOrdering() == Ordering::byVDIM;
-        const ElementMap map{space ? space->CellNodes().Read() : device_restriction->GatherMap().Read(), n/vd,
+        const ElementMap map{space ? space->CellNodes().Read() : nodal_restriction->GatherMap().Read(), n/vd,
                              interleaved ? vd : 1, interleaved ? 1 : fes->GetNDofs()};
         const auto input = x.Read();
         y.UseDevice(true);
@@ -152,12 +151,12 @@ void VoxelOperator::AssembleDiagonal(Vector &diagonal) const
         { out[i] = count[i/vd] * matrix[(i%vd)*nd*(n+1)]; });
         return;
     }
-    if (device_restriction)
+    if (nodal_restriction)
     {
         const int vd = fes->GetVDim(), nd = n/vd, nodes = fes->GetNDofs();
         const bool interleaved = fes->GetOrdering() == Ordering::byVDIM;
-        const auto offsets = device_restriction->Offsets().Read();
-        const auto incident = device_restriction->Indices().Read();
+        const auto offsets = nodal_restriction->Offsets().Read();
+        const auto incident = nodal_restriction->Indices().Read();
         auto out = diagonal.Write();
         mfem::forall(nodes, [=] MFEM_HOST_DEVICE(int node)
         {

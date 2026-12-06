@@ -236,6 +236,61 @@ void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
     }
 }
 
+// A constant unit displacement has zero strain. Its mass energy equals
+// the volume of the full coarse voxels, including their unoccupied children.
+void CheckRediscretization(const VoxelSpace &space, const VoxelReference &ref,
+                           ParFiniteElementSpace &fes, Operator &fine)
+{
+    const auto &part = space.Partition();
+    const int levels = 3, vd = space.Components();
+    CellOwnership owners(space.Comm(), part.cells, levels);
+    DenseMatrix element;
+    ref.ElementMatrix(part.h, vd > 1, element);
+    element.ReadWrite(); // the reference matrix can arrive in device memory
+    Array<int> essential;
+    auto graph = make_unique<VoxelGraph>(fes, part.cells, ref);
+    VoxelGraphHierarchy hierarchy(make_unique<VoxelGraph>(fes, part.cells, ref),
+                                 essential, levels, owners, ref, element, fine, false,
+                                 Coarsening::Naive, CoarseOperator::Rediscretized);
+    double h = part.h;
+    for (int level = levels-2; level >= 0; --level)
+    {
+        graph = make_unique<VoxelGraph>(graph->CoarsenNaive(owners,level));
+        h *= 2;
+        auto &op = hierarchy.GetParOperator(level);
+        Vector x(op.Width()), ax(op.Height());
+        for (int i = 0; i < x.Size(); ++i) { x[i] = i%vd == 0; }
+        op.Mult(x,ax);
+        const auto energy = InnerProduct(space.Comm(),x,ax);
+        const auto volume = graph->GlobalNE()*pow(h,part.dim);
+        MFEM_VERIFY(abs(energy-volume) < 1e-8*volume, "Full-voxel mass energy " << energy << " (expected " << volume
+                    << ", level " << level << ", dim " << part.dim << ", components " << vd << ")");
+    }
+}
+
+// Check the gather-map and generic restriction paths against MFEM assembly.
+void CheckNativeOperator(ParFiniteElementSpace &fes)
+{
+    const int vd = fes.GetVDim();
+    ParBilinearForm form(&fes);
+    ConstantCoefficient one(1);
+    if (vd == 1) { form.AddDomainIntegrator(new MassIntegrator(one)); }
+    else { form.AddDomainIntegrator(new VectorMassIntegrator(one)); }
+    form.Assemble();
+    form.Finalize();
+    VoxelOperator op(form);
+    Vector x(fes.GetVSize()), expected(x.Size()), actual(x.Size());
+    x.Randomize(21 + Mpi::WorldRank());
+    form.SpMat().Mult(x,expected);
+    op.Mult(x,actual);
+    actual -= expected;
+    MFEM_VERIFY(actual.Normlinf() <= 1e-12*(1+expected.Normlinf()), "Native operator mismatch");
+    form.SpMat().GetDiag(expected);
+    op.AssembleDiagonal(actual);
+    actual -= expected;
+    MFEM_VERIFY(actual.Normlinf() <= 1e-12*(1+expected.Normlinf()), "Native diagonal mismatch");
+}
+
 void Test(int dim, const string &prefix)
 {
     CheckInterpolation(dim,1);
@@ -244,6 +299,16 @@ void Test(int dim, const string &prefix)
     Array<int> assignment(serial.GetNE());
     for (int i = 0; i < assignment.Size(); ++i) { assignment[i] = i % Mpi::WorldSize(); }
     ParMesh mesh(MPI_COMM_WORLD, serial, assignment);
+    H1_FECollection quadratic(2,dim);
+    for (auto ordering : {Ordering::byNODES, Ordering::byVDIM})
+    {
+        ParFiniteElementSpace q2(&mesh,&quadratic,dim,ordering);
+        CheckNativeOperator(q2);
+    }
+    L2_FECollection discontinuous(2,dim);
+    ParFiniteElementSpace l2(&mesh,&discontinuous);
+    CheckNativeOperator(l2);
+
     auto part = VoxelPartition::FromMesh(mesh, MPI_COMM_WORLD);
     part.Write(prefix, Mpi::WorldRank(), Mpi::WorldSize(), VoxelPartition::NewFileSet(MPI_COMM_WORLD));
 
@@ -294,6 +359,7 @@ void Test(int dim, const string &prefix)
         VoxelGraph native_graph(fes,part.cells,ref);
         VoxelSpace from_fes(fes);
         CheckGalerkin(from_fes,ref,fes,*A);
+        CheckRediscretization(from_fes,ref,fes,*A);
         Check(from_fes,fes,ref,input,action,diagonal,load,native_graph);
         VoxelSpace binary(MPI_COMM_WORLD,VoxelPartition::Read(prefix,MPI_COMM_WORLD),vd);
         Check(binary,fes,ref,input,action,diagonal,load,native_graph);
@@ -307,8 +373,11 @@ int main(int argc,char **argv)
 {
     Mpi::Init();
     Hypre::Init();
-    MFEM_VERIFY(argc == 3,"Usage: voxel_space_test <temporary output prefix> <cpu|cuda>");
+    MFEM_VERIFY(argc == 3,"Usage: voxel_space_test <temporary output prefix> <cpu|omp|cuda>");
     Device device(argv[2]);
+#if defined(HYPRE_USING_GPU_AWARE_MPI) && MFEM_HYPRE_VERSION >= 23100
+    HYPRE_SetGpuAwareMPI(Device::GetGPUAwareMPI());
+#endif
     Test(2,string(argv[1])+".2d");
     Test(3,string(argv[1])+".3d");
     for (int dim : {2,3})

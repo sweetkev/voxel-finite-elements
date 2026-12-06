@@ -187,7 +187,11 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
     MPI_Allreduce(MPI_IN_PLACE, &constrained, 1, MPI_INT, MPI_LOR, fine_graph->GetComm());
 
     DenseMatrix full_voxel_matrix;
-    if (operator_method == CoarseOperator::Rediscretized) { full_voxel_matrix = element_matrix; }
+    if (operator_method == CoarseOperator::Rediscretized)
+    {
+        full_voxel_matrix = element_matrix;
+        full_voxel_matrix.HostRead(); // reference child projections use host dense algebra
+    }
     const FirstCoarseOperator *patterns = nullptr;
     DenseTensor element_blocks;
     vector<double> times(timings ? 3 * (nlevels - 1) : 0);
@@ -196,6 +200,16 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
         const double start = timings ? MPI_Wtime() : 0.0;
         auto coarse_graph = make_unique<VoxelGraph>(coarsening == Coarsening::Naive
             ? fine_graph->CoarsenNaive(ownership, i) : fine_graph->CoarsenGraph(ownership, i));
+#if defined(HYPRE_USING_CUSPARSE) && MFEM_HYPRE_VERSION == 30100
+        // With HYPRE 3.1 and cuSPARSE (CUDA 12.9), SpMV can lose the
+        // diagonal contribution on a rank owning a single coarse row.
+        // The HYPRE implementation is a process-local library setting.
+        if (Device::Allows(Backend::CUDA_MASK) &&
+            (coarse_graph->TrueSize() == 1 || fine_graph->TrueSize() == 1))
+        {
+            HYPRE_SetSpMVUseVendor(0);
+        }
+#endif
         const double graph_end = timings ? MPI_Wtime() : 0.0;
         const bool compact = i == nlevels-2 && reference_fes.GetVDim() > 1;
         prolongations[i] = CreateProlongation(*coarse_graph, *fine_graph, compact);
