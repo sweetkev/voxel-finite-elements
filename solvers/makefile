@@ -17,7 +17,7 @@ MESH_SRCS := \
 	meshing/pixel_mesh.cpp \
 	meshing/voxel_image.cpp
 
-VOXEL_SRCS := voxel/halo.cpp voxel/partition.cpp voxel/space.cpp voxel/reference.cpp voxel/voxel_operator.cpp
+VOXEL_SRCS := voxel/device_lattice.cpp voxel/halo.cpp voxel/partition.cpp voxel/space.cpp voxel/reference.cpp voxel/voxel_operator.cpp
 VOXEL_OBJS := $(VOXEL_SRCS:%.cpp=$(BUILD_DIR)/%.o)
 
 GRAPH_SRCS := \
