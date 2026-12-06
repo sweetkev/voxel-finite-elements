@@ -136,24 +136,26 @@ int main(int argc, char *argv[])
     unique_ptr<ParFiniteElementSpace> pfes;
     unique_ptr<VoxelSpace> space;
     int dim;
+    int vdim;
     if (binary)
     {
         report("Reading partitioned voxel input");
         auto partition = VoxelPartition::Read(prefix, comm);
         dim = partition.dim;
-        space = make_unique<VoxelSpace>(comm, std::move(partition), elasticity ? dim : 1);
+        vdim = elasticity ? dim : 1;
+        space = make_unique<VoxelSpace>(comm, std::move(partition), vdim);
     }
     else
     {
         report("Loading parallel mesh");
         mesh = make_unique<ParMesh>(LoadParMesh(prefix));
         dim = mesh->Dimension();
+        vdim = elasticity ? dim : 1;
         fec = make_unique<H1_FECollection>(order, dim);
-        pfes = make_unique<ParFiniteElementSpace>(mesh.get(), fec.get(), elasticity ? dim : 1,
+        pfes = make_unique<ParFiniteElementSpace>(mesh.get(), fec.get(), vdim,
                                                    Ordering::byVDIM);
         if (order == 1) { space = make_unique<VoxelSpace>(*pfes); }
     }
-    const int vdim = elasticity ? dim : 1;
     VoxelReference reference(dim, order, vdim);
     unique_ptr<VoxelOperator> voxel_op;
     vector<CellIndex> higher_order_cells;
