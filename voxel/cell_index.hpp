@@ -30,3 +30,10 @@ template<> struct std::hash<CellIndex>
 
 // Corner numbering of MFEM squares and cubes.
 MFEM_HOST_DEVICE inline int CornerBits(int corner) { return corner ^ ((corner & 2) >> 1); }
+
+MFEM_HOST_DEVICE inline CellIndex ParentCell(const std::array<int,3> &x)
+{
+    CellIndex p;
+    for (int d = 0; d < 3; ++d) { p[d] = x[d]/2 - (x[d]%2 < 0); }
+    return p;
+}

@@ -108,8 +108,15 @@ assembly on the GPU. The fine H1 operator gathers local DOFs, applies the
 element matrix, and sums directly into the output vector. The finest elasticity
 prolongation and its transpose share scalar interpolation stencils across all
 displacement components and exchange only the required ghost values. CUDA
-also builds coarse graph adjacency and the remaining prolongation matrices.
-Component discovery, distributed numbering, and ownership exchanges use the host.
+also builds the remaining prolongation matrices.
+
+For Q1 voxel spaces, CUDA identifies vertices and builds the element-to-vertex
+map from lattice occupancy. For compact partitions the first graph coarsening
+uses child occupancy masks to find neighboring parents directly. Sparse bounding
+boxes use the general graph path. At subsequent levels the GPU finds connected
+components within each parent cell, builds their adjacency, and identifies
+shared local DOFs. MPI exchanges for partition interfaces and distributed DOF
+numbering are staged on the host. Single-rank runs skip the ownership directory.
 
 On the first Galerkin level below the finest, CUDA stores one element matrix
 per occupied-child pattern and one table index per graph component. Chebyshev

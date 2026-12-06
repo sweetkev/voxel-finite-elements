@@ -10,13 +10,6 @@ using namespace std;
 
 namespace
 {
-MFEM_HOST_DEVICE CellIndex Parent(const CellCoordinates &x)
-{
-    CellIndex p;
-    for (int d = 0; d < 3; ++d) { p[d] = x[d]/2 - (x[d]%2 < 0); }
-    return p;
-}
-
 struct Record { CellCoordinates cell; int value; };
 struct Update { int slot, value, sender; };
 
@@ -134,7 +127,7 @@ bool BuildFirstVoxelGraph(const VoxelSpace &space, vector<int> &offsets, vector<
     int b[6] = {INT_MAX,INT_MAX,INT_MAX,INT_MIN,INT_MIN,INT_MIN};
     for (auto &x : part.cells)
     {
-        const auto p = Parent(x.ijk);
+        const auto p = ParentCell(x.ijk);
         for (int d = 0; d < 3; ++d)
         {
             b[d] = min(b[d],p[d]-(d < dim));
@@ -155,7 +148,7 @@ bool BuildFirstVoxelGraph(const VoxelSpace &space, vector<int> &offsets, vector<
     {
         const auto x = positions[e];
         const int bits = (x[0]&1) + 2*(x[1]&1) + 4*(x[2]&1);
-        SetMaskBits(mask[box.Index(Parent(x))],1 << CornerBits(bits));
+        SetMaskBits(mask[box.Index(ParentCell(x))],1 << CornerBits(bits));
     });
 
     vector<int> boxes(6*ranks);
@@ -219,7 +212,7 @@ bool BuildFirstVoxelGraph(const VoxelSpace &space, vector<int> &offsets, vector<
     parents.resize(ne);
     Array<int> parent_view(parents.data(),ne);
     auto p = parent_view.Write();
-    mfem::forall(ne,[=] MFEM_HOST_DEVICE(int e) { p[e] = ids[box.Index(Parent(positions[e]))]; });
+    mfem::forall(ne,[=] MFEM_HOST_DEVICE(int e) { p[e] = ids[box.Index(ParentCell(positions[e]))]; });
     parent_view.HostRead();
 
     const MaskAdjacency adjacency{box,Contacts(dim),mask,ids,owned.Read(),first,first+nowned};
@@ -242,8 +235,6 @@ bool BuildFirstVoxelGraph(const VoxelSpace &space, vector<int> &offsets, vector<
         int nl = li[e], nr = ri[e];
         adjacency.Row(e,nl,nr,lj,rj);
     });
-    local.HostReadJ();
-    remote.HostReadJ();
     cells.resize(nowned);
     const auto host = owned.HostRead();
     for (int e = 0; e < nowned; ++e) { cells[e] = CellIndex(host[e].cell); }

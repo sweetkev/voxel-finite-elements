@@ -55,13 +55,14 @@ public:
     int GlobalNE() const { return element_offsets.back(); }
 
     // Adjacency between local elements, in local element numbering.
-    const Table &GetGraph() const { EnsureAdjacency(); return graph; }
+    const Table &GetGraph() const { EnsureAdjacency(); graph.HostReadJ(); return graph; }
 
     // Global numbers of the neighbors of each local element that live on
     // other ranks (one row per local element).
     const Table &GetOffRankNeighbors() const
     {
         EnsureAdjacency();
+        off_rank_neighbors.HostReadJ();
         return off_rank_neighbors;
     }
 
