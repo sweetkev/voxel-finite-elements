@@ -1,3 +1,4 @@
+#include "halo.hpp"
 #include "first_coarse_operator.hpp"
 #include "general/forall.hpp"
 
@@ -106,7 +107,8 @@ void FirstCoarseOperator::BuildHalo(const VoxelGraph &coarse)
     node_to_element_dofs.ShiftUpI();
 
     const int nr = columns.size();
-    halo = BuildGhostGather(coarse, columns.data(), nr);
+    halo = BuildGhostGather(coarse.GetComm(), coarse.GlobalTrueSize(), coarse.TruePartition(),
+                                columns.data(), nr);
     ghost_x.SetSize(nr);
     ghost_y.SetSize(nr);
     ghost_x.UseDevice(true);

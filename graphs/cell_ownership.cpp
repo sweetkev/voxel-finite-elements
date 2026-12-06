@@ -22,11 +22,11 @@ CellIndex AncestorCell(const CellIndex &cell, int current_level, int coarse_leve
     // floor(i / 2^(current_level - coarse_level)) componentwise. C++ integer
     // division truncates toward zero, so negative indices are rounded down
     // explicitly.
-    const int div = 1 << (current_level - coarse_level);
+    const int64_t div = int64_t(1) << (current_level - coarse_level);
     CellIndex ancestor;
     for (int d = 0; d < 3; ++d)
     {
-        const int i = cell[d];
+        const int64_t i = cell[d];
         ancestor[d] = (i >= 0) ? i / div : -((-i + div - 1) / div);
     }
     return ancestor;
@@ -36,12 +36,11 @@ int ChildIndex(const CellIndex &cell)
 {
     // Lexicographic child position (x fastest) to refinement ordering. The
     // first 4 entries are the quad ordering; all 8 are the hex ordering.
-    static constexpr int map_from_lex[8] = {0, 1, 3, 2, 4, 5, 7, 6};
     const CellIndex parent = AncestorCell(cell, 1, 0);
     const int dx = cell[0] - 2 * parent[0];
     const int dy = cell[1] - 2 * parent[1];
     const int dz = cell[2] - 2 * parent[2];
-    return map_from_lex[dx + 2 * dy + 4 * dz];
+    return CornerBits(dx + 2*dy + 4*dz);
 }
 
 CellOwnership::CellOwnership(MPI_Comm comm_, const vector<CellIndex> &fine_cells,

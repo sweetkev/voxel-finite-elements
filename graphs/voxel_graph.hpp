@@ -1,7 +1,8 @@
 #pragma once
 
-#include "voxel_image.hpp"
 #include "cell_ownership.hpp"
+#include "space.hpp"
+#include "reference.hpp"
 #include "mfem.hpp"
 #include <unordered_map>
 
@@ -21,7 +22,9 @@ public:
     // vertices.
     VoxelGraph(const ParFiniteElementSpace &pfes,
                vector<CellIndex> element_to_cell,
-               const FiniteElementSpace &reference_fes);
+               const VoxelReference &reference_fes);
+
+    VoxelGraph(const VoxelSpace &space, const VoxelReference &reference);
 
     // Returns the graph over a coarsened mesh. Each grid cell of the coarse 
     // mesh is obtained by coarsening a 2x2(x2) block of grid cells in the finer
@@ -74,7 +77,7 @@ public:
     // True DOFs are interleaved by component at each scalar node.
     HYPRE_BigInt GlobalTrueDof(int broken_dof, int component = 0) const
     {
-        return local_to_true[broken_to_local_dof[broken_dof]] + component;
+        return (space ? space->GlobalDof(broken_dof) : local_to_true[broken_to_local_dof[broken_dof]]) + component;
     }
 
     // Boolean assembly map, constructed only when assembling a coarse matrix.
@@ -86,11 +89,12 @@ public:
         return fine_to_coarse_element_map;
     }
 
-    const CellIndex &GetElementCell(int e) const { return element_to_cell[e]; }
+    const CellIndex &GetElementCell(int e) const { return Cells()[e]; }
 
     int Size() const { return graph.Size(); }
 
 private:
+    const VoxelSpace *space = nullptr;
     MPI_Comm comm;
     int rank;
 
@@ -103,6 +107,8 @@ private:
     Table graph;
     Table off_rank_neighbors;
     vector<CellIndex> element_to_cell;
+    const vector<CellIndex> &Cells() const
+    { return space ? space->Partition().cells : element_to_cell; }
 
     // Fine-to-coarse element map. This is the "labeling" of each fine element
     // that determines which coarse element it belongs to (global coarse
@@ -110,7 +116,7 @@ private:
     vector<int> fine_to_coarse_element_map;
 
     // Reference FES needed to determine DoF identification
-    const FiniteElementSpace &reference_fes;
+    const VoxelReference &reference_fes;
 
     // Number of distinct dofs on this rank.
     int num_local_dofs = 0;
@@ -133,7 +139,7 @@ private:
     VoxelGraph(MPI_Comm comm, vector<int> element_offsets, Table graph,
                Table off_rank_neighbors,
                vector<CellIndex> element_to_cell, 
-               const FiniteElementSpace &reference_fes);
+               const VoxelReference &reference_fes);
 
     // Finds off_rank_neighbors: elements on other ranks sharing a mesh vertex
     // with a local element. Collective.
@@ -177,8 +183,3 @@ private:
     int GetNeighborDof(const CellIndex &e_cell, int e_dof,
                        const CellIndex &neighbor_cell) const;
 };
-
-// Gather global true DOFs into a rank-local ghost vector. Its transpose sums
-// remote contributions back to the owners. Null when all ghost lists are empty.
-unique_ptr<HypreParMatrix> BuildGhostGather(const VoxelGraph &graph,
-                                            const HYPRE_BigInt *columns, int count);

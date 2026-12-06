@@ -36,6 +36,8 @@ build/
 *.app
 naive_solver
 graph_solver
+/solvers/convert_voxel_parts
+/solvers/partition_voxels
 
 *.dSYM
 

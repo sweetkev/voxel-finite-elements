@@ -17,8 +17,10 @@ MESH_SRCS := \
 	meshing/pixel_mesh.cpp \
 	meshing/voxel_image.cpp
 
+VOXEL_SRCS := voxel/halo.cpp voxel/partition.cpp voxel/space.cpp voxel/reference.cpp voxel/voxel_operator.cpp
+VOXEL_OBJS := $(VOXEL_SRCS:%.cpp=$(BUILD_DIR)/%.o)
+
 GRAPH_SRCS := \
-	graphs/voxel_operator.cpp \
 	graphs/voxel_graph.cpp \
 	graphs/voxel_graph_operator.cpp \
 	graphs/first_coarse_operator.cpp \
@@ -31,9 +33,9 @@ GRAPH_SRCS := \
 MESH_OBJS := $(MESH_SRCS:%.cpp=$(BUILD_DIR)/%.o)
 GRAPH_OBJS := $(GRAPH_SRCS:%.cpp=$(BUILD_DIR)/%.o)
 
-PROGRAMS := naive_solver graph_solver
+PROGRAMS := naive_solver graph_solver convert_voxel_parts partition_voxels
 
-CXXFLAGS := $(MFEM_FLAGS) -I$(SRC_DIR)/meshing -I$(SRC_DIR)/graphs -MMD -MP
+CXXFLAGS := $(MFEM_FLAGS) -I$(SRC_DIR)/voxel -I$(SRC_DIR)/meshing -I$(SRC_DIR)/graphs -MMD -MP
 
 .PHONY: all clean
 
@@ -41,9 +43,15 @@ all: $(PROGRAMS)
 
 naive_solver: $(BUILD_DIR)/naive_solver.o $(MESH_OBJS) $(MFEM_LIB_FILE)
 
-graph_solver: $(BUILD_DIR)/graph_solver.o $(MESH_OBJS) $(GRAPH_OBJS) $(MFEM_LIB_FILE)
+graph_solver: $(BUILD_DIR)/graph_solver.o $(MESH_OBJS) $(GRAPH_OBJS) $(VOXEL_OBJS) $(MFEM_LIB_FILE)
 
-$(PROGRAMS):
+convert_voxel_parts: $(BUILD_DIR)/utilities/convert_voxel_parts.o $(BUILD_DIR)/voxel/partition.o $(MFEM_LIB_FILE)
+
+partition_voxels: $(BUILD_DIR)/utilities/partition_voxels.o $(BUILD_DIR)/voxel/partition.o $(MFEM_LIB_FILE)
+
+$(BUILD_DIR)/voxel_space_test: $(BUILD_DIR)/tests/voxel_space.o $(VOXEL_OBJS) $(GRAPH_OBJS) $(MFEM_LIB_FILE)
+
+$(PROGRAMS) $(BUILD_DIR)/voxel_space_test:
 	$(MFEM_CXX) $(MFEM_LINK_FLAGS) $(filter %.o,$^) -o $@ $(MFEM_LIBS)
 
 # library sources from SRC_DIR

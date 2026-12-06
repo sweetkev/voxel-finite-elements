@@ -9,19 +9,19 @@ class VoxelGraphOperator
 {
 public:
     // The fine operator supplies the common voxel matrix for coarsening.
-    VoxelGraphOperator(FiniteElementSpace &reference_fes_, VoxelGraph &graph_,
+    VoxelGraphOperator(const VoxelReference &reference_fes_, VoxelGraph &graph_,
                        const DenseMatrix &element_matrix);
 
     // Constructor for coarser levels which uses the finer operator. graph_ is
     // the coarsening of fine_operator's graph, and local_prolongation(k) is
     // the prolongation from a coarse element to its child with ChildIndex k.
-    VoxelGraphOperator(FiniteElementSpace &reference_fes_, VoxelGraph &graph_,
+    VoxelGraphOperator(const VoxelReference &reference_fes_, VoxelGraph &graph_,
                        VoxelGraphOperator &fine_operator,
                        const DenseTensor &local_prolongation,
                        CoarseOperator method = CoarseOperator::Galerkin);
 
     // Assemble the same element blocks used by the first coarse matrix-free apply.
-    VoxelGraphOperator(FiniteElementSpace &reference_fes_, VoxelGraph &graph_,
+    VoxelGraphOperator(const VoxelReference &reference_fes_, VoxelGraph &graph_,
                        const DenseTensor &blocks, const Array<int> &element_blocks);
 
     // Parallel matrix A_par = Λᵀ Â Λ in the graph's true dof numbering.
@@ -29,7 +29,7 @@ public:
 
 private:
     DenseMatrix A_ref;
-    FiniteElementSpace &reference_fes;
+    const VoxelReference &reference_fes;
 
     SparseMatrix A_hat;
 

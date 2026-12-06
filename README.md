@@ -25,6 +25,82 @@ one MPI rank per part and pass the common prefix:
 mpirun -np 4 ./graph_solver --partitioned-mesh mesh --coarsening naive --coarse-operator rediscretized
 ```
 
+## Partitioned Q1 voxel input
+
+Build the driver and both converters with `make -C solvers`. The commands below run
+from `solvers/`. Each binary partition contains the cells owned by one MPI rank.
+The MPI size at solve time must match the number of partitions.
+
+Convert an existing set of MFEM partitions once, preserving the element order
+and partition assignment. Supply distinct input and output prefixes.
+
+```sh
+srun -n 64 ./convert_voxel_parts -m /data/Bone72kVoxel64/level_0.mesh -o /data/bone.q1
+srun -n 64 ./graph_solver --frontend voxel -m /data/bone.q1 -n -t -p e
+```
+
+To preprocess a serial MFEM mesh or occupancy image, run one process and specify
+the number of output parts. Recursive coordinate bisection balances occupied
+cells and keeps nearby cells together. The input and partitioning workspace must
+fit in host memory on the preprocessing node.
+
+```sh
+./partition_voxels -m ../voxel_data/bone_72k.mesh -np 4 -o /data/bone4.q1
+./partition_voxels -m ../voxel_data/cube.nhdr -np 4 -o /data/cube4.q1
+srun -N 1 -n 4 --gpus-per-task=1 ./graph_solver -fe voxel -m /data/cube4.q1 -d cuda -t
+```
+
+The image reader accepts attached raw NRRD (`.nrrd`) and detached raw NRRD
+(`.nhdr`) with 8-, 16-, or 32-bit integer samples. Every nonzero sample is
+occupied. `space directions` or `spacings` specify the physical voxel width.
+The grid must have positive, uniform spacing and axis-aligned square or cubic
+cells. A supplied `space origin` locates the center of the first sample. With
+no origin, the first lower corner is zero. Detached data paths are relative to
+the header.
+
+The default `--frontend mfem` reads MFEM partitions. Both front ends use
+`VoxelSpace` for Q1. The binary path builds connectivity, shared-node ownership,
+and physical boundaries directly from integer cell indices. It runs without
+constructing an MFEM mesh or FE space. Coincident fine vertices share a node,
+including at edge-only and corner-only contacts. The MFEM front end also
+supports higher orders through the native FE space.
+
+`--rhs auto` uses native MFEM fast assembly for MFEM input and the constant
+voxel load for binary input. Use `--rhs voxel` on Q1 MFEM input to compare
+assembly independently of input format. The default Dirichlet condition covers
+the entire physical boundary, including cavities. Use `--boundary-attribute N`
+to constrain just label `N`. Converters preserve MFEM boundary labels. Exterior
+faces of an occupancy image have label 1.
+
+### Binary layout
+
+Version 1 uses little-endian integers and IEEE binary64. Files are named
+`prefix.000000`, `prefix.000001`, and so on. Each file contains, consecutively,
+
+- Eight magic bytes `VOXELQ1\0`, followed by four 32-bit integers for version,
+  dimension, rank, and partition count.
+- An unsigned 64-bit conversion identifier shared by all parts.
+- The cell width and three lattice origin coordinates as four binary64 values.
+  The lower corner of cell `k` is `origin + h*k`.
+- Two unsigned 64-bit counts giving the number of cells and the number of
+  explicitly labelled faces.
+- Three signed 32-bit indices per owned cell, with zero z in 2D.
+- Three signed 32-bit integers per face record giving the local cell index,
+  side (`2*axis + upper`), and positive boundary attribute. Attribute 1 is
+  implicit on exposed faces.
+
+The distributed regression test compares the two constructors to assembled
+MFEM matrices, loads, essential DOFs, and fine graphs in 2D and 3D. Run it
+with a temporary output prefix for its partition files.
+
+```sh
+make build/voxel_space_test
+work=$(mktemp -d)
+srun -n 4 ./build/voxel_space_test "$work/check" cpu
+```
+
+## Solver backend
+
 Select the MFEM backend with `-d cpu` (the default) or `-d cuda` in
 `graph_solver`. The short boundary-condition flags are `-dbc` for Dirichlet
 and `-n` for Neumann. CUDA runs the fine voxel operator, diagonal, and load

@@ -3,7 +3,7 @@
 #include "voxel_graph.hpp"
 #include "cell_ownership.hpp"
 
-VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
+VoxelGraphOperator::VoxelGraphOperator(const VoxelReference &reference_fes_,
                                        VoxelGraph &graph_, const DenseMatrix &element_matrix)
     : A_ref(element_matrix), reference_fes(reference_fes_), graph(graph_)
 {
@@ -11,7 +11,7 @@ VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
     A_ref.HostRead();
 }
 
-VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
+VoxelGraphOperator::VoxelGraphOperator(const VoxelReference &reference_fes_,
                                        VoxelGraph &graph_,
                                        VoxelGraphOperator &fine_operator,
                                        const DenseTensor &local_prolongation,
@@ -24,7 +24,7 @@ VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_,
     if (method == CoarseOperator::Rediscretized) { A_hat.Clear(); }
 }
 
-VoxelGraphOperator::VoxelGraphOperator(FiniteElementSpace &reference_fes_, VoxelGraph &graph_,
+VoxelGraphOperator::VoxelGraphOperator(const VoxelReference &reference_fes_, VoxelGraph &graph_,
                                        const DenseTensor &blocks, const Array<int> &element_blocks)
     : reference_fes(reference_fes_), graph(graph_)
 {
@@ -154,7 +154,7 @@ void VoxelGraphOperator::BuildAHat(VoxelGraphOperator &fine_operator,
 
 void VoxelGraphOperator::SetElementBlocks(const DenseTensor &blocks, const Array<int> *element_blocks)
 {
-    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof() * reference_fes.GetVDim();
+    const int dofs_per_elem = reference_fes.Dofs() * reference_fes.GetVDim();
     const int ne = graph.Size();
     const int nbdofs = ne * dofs_per_elem;
     A_hat = SparseMatrix(nbdofs, nbdofs);

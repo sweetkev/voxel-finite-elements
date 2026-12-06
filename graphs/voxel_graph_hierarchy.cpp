@@ -172,13 +172,13 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                     Array<int> &fine_ess_dofs,
                     int nlevels,
                     const CellOwnership &ownership,
-                    FiniteElementSpace &reference_fes_,
+                    const VoxelReference &reference_fes_,
                     const DenseMatrix &element_matrix, Operator &fine_A_, bool timings,
                     Coarsening coarsening, CoarseOperator operator_method, bool assemble_first_coarse)
                     : fine_A(fine_A_),
                       reference_fes(reference_fes_)
 {
-    CreateLocalProlongation(reference_fes.GetMesh()->Dimension());
+    reference_fes.ChildInterpolation(local_prolongation);
 
     ess_true_dofs.resize(nlevels);
     prolongations.resize(nlevels - 1);
@@ -285,59 +285,11 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
     }
 }
 
-void VoxelGraphHierarchy::CreateLocalProlongation(int dim)
-{
-    Mesh element;
-    Geometry::Type geom;
-    if (dim == 2)
-    {
-        element = Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
-    }
-    else if (dim == 3)
-    {
-        element = Mesh::MakeCartesian3D(1, 1, 1, Element::HEXAHEDRON);
-    }
-    else
-    {
-        MFEM_ABORT("Unsupported dimension.");
-    }
-    geom = element.GetTypicalElementGeometry();
-
-    element.UniformRefinement();
-
-    // Create local prolongation by refining a single element.
-    const CoarseFineTransformations &rtrans = element.GetRefinementTransforms();
-    const auto &pmats = rtrans.point_matrices[geom];
-    const int nmat = pmats.SizeK();
-
-    const FiniteElement *fe = reference_fes.GetFE(0);
-    const int ldof = fe->GetDof();
-
-    IsoparametricTransformation isotr;
-    isotr.SetIdentityTransformation(geom);
-
-    const int vdim = reference_fes.GetVDim();
-    local_prolongation.SetSize(ldof * vdim, ldof * vdim, nmat);
-    local_prolongation = 0.0;
-    DenseMatrix scalar_block(ldof);
-
-    for (int i = 0; i < nmat; i++)
-    {
-        isotr.SetPointMat(pmats(i));
-        fe->GetLocalInterpolation(isotr, scalar_block);
-        auto &block = local_prolongation(i);
-        for (int c = 0; c < vdim; ++c)
-        {
-            block.SetSubMatrix(c * ldof, c * ldof, scalar_block);
-        }
-    }
-}
-
 unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
     const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph, bool compact)
 {
     const auto &parents = fine_graph.GetFineToCoarseElementMap();
-    const int ndof = reference_fes.GetFE(0)->GetDof();
+    const int ndof = reference_fes.Dofs();
     const int vdim = reference_fes.GetVDim();
     const int nrows = fine_graph.TrueSize();
     const auto first = fine_graph.FirstTrueDof();
@@ -436,22 +388,4 @@ unique_ptr<HypreParMatrix> VoxelGraphHierarchy::CreateProlongation(
     }
 
     return P;
-}
-
-Mesh CreateReferenceMesh(int dim)
-{
-    if (dim == 2)
-    {
-        return Mesh::MakeCartesian2D(3, 3, Element::QUADRILATERAL, false,
-                                     1.0, 1.0, false);
-    }
-    else if (dim == 3)
-    {
-        return Mesh::MakeCartesian3D(3, 3, 3, Element::HEXAHEDRON,
-                                     1.0, 1.0, 1.0, false);
-    }
-    else
-    {
-        MFEM_ABORT("Unsupported dimension.");
-    }
 }

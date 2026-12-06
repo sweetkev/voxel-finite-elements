@@ -1,7 +1,6 @@
 #include "voxel_graph.hpp"
 #include "coarse_adjacency.hpp"
 #include "mfem.hpp"
-#include "voxel_image.hpp"
 #include <unordered_map>
 #include <algorithm>
 
@@ -119,7 +118,7 @@ Array<HYPRE_BigInt> HyprePartitioning(const vector<int> &offsets, int rank)
 
 VoxelGraph::VoxelGraph(const ParFiniteElementSpace &pfes,
                        vector<CellIndex> element_to_cell_,
-                       const FiniteElementSpace &reference_fes_)
+                       const VoxelReference &reference_fes_)
     : comm(pfes.GetComm()), rank(pfes.GetMyRank()),
       element_to_cell(std::move(element_to_cell_)),
       reference_fes(reference_fes_)
@@ -151,6 +150,17 @@ VoxelGraph::VoxelGraph(const ParFiniteElementSpace &pfes,
    {
       local_to_true[i] = pfes.GetGlobalTDofNumber(pfes.DofToVDof(i, 0));
    }
+}
+
+VoxelGraph::VoxelGraph(const VoxelSpace &fes, const VoxelReference &reference)
+    : space(&fes), comm(fes.Comm()),
+      reference_fes(reference), global_true_dofs(fes.GlobalSize()), num_true_dofs(fes.TrueSize())
+{
+    MPI_Comm_rank(comm, &rank);
+    element_offsets = GlobalOffsets(comm, Cells().size());
+    true_partition.SetSize(HYPRE_AssumedPartitionCheck() ? 2 : element_offsets.size());
+    copy_n(fes.TruePartition(), true_partition.Size(), true_partition.GetData());
+    fes.BuildAdjacency(graph, off_rank_neighbors);
 }
 
 int VoxelGraph::ElementRank(int global_e) const
@@ -253,7 +263,7 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
    };
    for (int e = 0; e < ne; ++e)
    {
-      const CellIndex cell = AncestorCell(element_to_cell[e], fine_level, coarse_level);
+      const CellIndex cell = AncestorCell(Cells()[e], fine_level, coarse_level);
       const int owner = ownership.GetOwner(coarse_level, cell);
       if (owner == rank)
       {
@@ -450,7 +460,7 @@ VoxelGraph VoxelGraph::CoarsenNaive(const CellOwnership &ownership, int level)
    const int ne = owned.size();
    auto offsets = GlobalOffsets(comm, ne);
    const int first = offsets[rank];
-   const int dz_max = reference_fes.GetMesh()->Dimension() == 3 ? 1 : 0;
+   const int dz_max = reference_fes.Dimension() == 3 ? 1 : 0;
    auto visit_neighbors = [&](const CellIndex &cell, auto visit)
    {
       for (int dz = -dz_max; dz <= dz_max; ++dz)
@@ -466,7 +476,7 @@ VoxelGraph VoxelGraph::CoarsenNaive(const CellOwnership &ownership, int level)
 
    // Query each distinct parent or neighboring grid position once per rank.
    unordered_map<CellIndex, int> numbers;
-   for (const auto &cell : element_to_cell)
+   for (const auto &cell : Cells())
    {
       numbers.emplace(AncestorCell(cell, level + 1, level), -1);
    }
@@ -479,7 +489,7 @@ VoxelGraph VoxelGraph::CoarsenNaive(const CellOwnership &ownership, int level)
    fine_to_coarse_element_map.resize(Size());
    for (int e = 0; e < Size(); ++e)
    {
-      const int parent = numbers.at(AncestorCell(element_to_cell[e], level + 1, level));
+      const int parent = numbers.at(AncestorCell(Cells()[e], level + 1, level));
       MFEM_VERIFY(parent >= 0, "Missing occupied parent cell.");
       fine_to_coarse_element_map[e] = parent;
    }
@@ -501,7 +511,7 @@ VoxelGraph VoxelGraph::CoarsenNaive(const CellOwnership &ownership, int level)
 VoxelGraph::VoxelGraph(MPI_Comm comm_, vector<int> element_offsets_,
                        Table graph_, Table off_rank_neighbors_,
                        vector<CellIndex> element_to_cell_,
-                       const FiniteElementSpace &reference_fes_)
+                       const VoxelReference &reference_fes_)
     : comm(comm_),
       element_offsets(std::move(element_offsets_)),
       element_to_cell(std::move(element_to_cell_)),
@@ -517,42 +527,12 @@ VoxelGraph::VoxelGraph(MPI_Comm comm_, vector<int> element_offsets_,
 
 void VoxelGraph::CreateReferenceDofMap()
 {
-    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
-    const int d = reference_fes.GetMesh()->Dimension();
-
-    local_to_neighbor_dof_map.SetSize(dofs_per_elem, pow(3,d));
-    local_to_neighbor_dof_map = -1;
-
-    Array<int> ref_dofs;
-    int central_element = 0.5 * (pow(3,d)-1);
-    reference_fes.GetElementDofs(central_element, ref_dofs);
-
-    // For each local dof of reference element, find the neighboring elements
-    // who share the dof, and list the corresponding local dof number on
-    // neighbor.
-    for (int i = 0; i < dofs_per_elem; ++i)
-    {
-        int dof = ref_dofs[i];
-        for (int e = 0; e < pow(3,d); ++e)
-        {
-            if (e == central_element) { continue; }
-            Array<int> neighbor_dofs;
-            reference_fes.GetElementDofs(e, neighbor_dofs);
-            for (int j = 0; j < neighbor_dofs.Size(); ++j)
-            {
-                if (neighbor_dofs[j] == dof)
-                {
-                    local_to_neighbor_dof_map(i,e) = j;
-                    break;
-                }
-            }
-        }
-    }
+    reference_fes.NeighborDofs(local_to_neighbor_dof_map);
 }
 
 void VoxelGraph::CreateBrokenToLocalDofMap()
 {
-    const int dofs_per_elem = reference_fes.GetFE(0)->GetDof();
+    const int dofs_per_elem = reference_fes.Dofs();
     const int ne = graph.Size();
     const int nbdofs = dofs_per_elem * ne;
     DisjointSets components(nbdofs);
@@ -583,14 +563,14 @@ void VoxelGraph::PropagateSharedLabels(vector<int> &label) const
 {
     const int nranks = element_offsets.size() - 1;
     if (GlobalNE() == 0 || ElementRank(0) == ElementRank(GlobalNE() - 1)) { return; }
-    const int ndof = reference_fes.GetFE(0)->GetDof();
+    const int ndof = reference_fes.Dofs();
 
     // Exchange the element geometry and local dof numbers once. The graph
     // is symmetric, so both ends discover the same shared pairs.
     vector<vector<int>> geometry(nranks);
     for (int e = 0; e < Size(); ++e)
     {
-        const auto &cell = element_to_cell[e];
+        const auto &cell = Cells()[e];
         for (int k = 0; k < off_rank_neighbors.RowSize(e); ++k)
         {
             const int neighbor = off_rank_neighbors.GetRow(e)[k];
@@ -764,7 +744,7 @@ void VoxelGraph::NumberTrueDofs()
 
 unique_ptr<HypreParMatrix> VoxelGraph::MakeBrokenToTrueDofMatrix() const
 {
-    const int ndof = reference_fes.GetFE(0)->GetDof();
+    const int ndof = reference_fes.Dofs();
     const int vdim = reference_fes.GetVDim();
     const int n = Size() * ndof * vdim;
     auto rows = HyprePartitioning(element_offsets, rank);
@@ -797,34 +777,9 @@ int VoxelGraph::GetNeighborDof(const CellIndex &e_cell, int e_dof,
 {
     int neighbor_ref_element = neighbor_cell[0] - e_cell[0] + 1
                              + 3 * (neighbor_cell[1] - e_cell[1] + 1);
-    if (reference_fes.GetMesh()->Dimension() == 3)
+    if (reference_fes.Dimension() == 3)
     {
         neighbor_ref_element += 9 * (neighbor_cell[2] - e_cell[2] + 1);
     }
     return local_to_neighbor_dof_map(e_dof, neighbor_ref_element);
-}
-
-unique_ptr<HypreParMatrix> BuildGhostGather(const VoxelGraph &coarse,
-                                            const HYPRE_BigInt *columns, int nr)
-{
-    MPI_Comm comm = coarse.GetComm();
-    int ranks, rank;
-    MPI_Comm_size(comm, &ranks);
-    MPI_Comm_rank(comm, &rank);
-    vector<int> counts(ranks);
-    MPI_Allgather(&nr, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
-    vector<HYPRE_BigInt> offsets(ranks+1, 0);
-    for (int r = 0; r < ranks; ++r) { offsets[r+1] = offsets[r] + counts[r]; }
-    if (offsets.back() == 0) { return nullptr; }
-
-    Array<int> rows(nr+1);
-    for (int i = 0; i <= nr; ++i) { rows[i] = i; }
-    Vector ones(nr);
-    ones = 1.0;
-    const auto *partition = offsets.data() + (HYPRE_AssumedPartitionCheck() ? rank : 0);
-    auto halo = make_unique<HypreParMatrix>(comm, nr, offsets.back(), coarse.GlobalTrueSize(),
-        rows.GetData(), columns, ones.GetData(), partition, coarse.TruePartition());
-    halo->CopyRowStarts();
-    halo->CopyColStarts();
-    return halo;
 }

@@ -68,8 +68,13 @@ int main(int argc, char *argv[])
     bool timings = false;
     string device_config = "cpu";
     string prefix;
+    string frontend = "mfem", rhs = "auto";
+    int boundary_attribute = 0;
 
     OptionsParser args(argc, argv);
+    args.AddOption(&frontend, "-fe", "--frontend", "Fine space input: mfem or voxel (partitioned binary Q1).");
+    args.AddOption(&rhs, "-rhs", "--rhs", "Domain load assembly: mfem, voxel or auto (use input frontend).");
+    args.AddOption(&boundary_attribute, "-ba", "--boundary-attribute", "Dirichlet face label (0 for the whole boundary).");
     args.AddOption(&device_config, "-d", "--device", "MFEM device configuration (cpu or cuda).");
     args.AddOption(&prefix, "-m", "--mesh", "Mesh prefix");
     args.AddOption(&prefix, "-pm", "--partitioned-mesh", "Prefix of rank-numbered MFEM mesh files.");
@@ -117,109 +122,129 @@ int main(int argc, char *argv[])
         if (Mpi::Root()) { cout << stage << endl; }
     };
 
-    // ParMesh pmesh = LoadParMesh(dir + "/level_0");
-    report("Loading parallel mesh");
-    ParMesh pmesh = LoadParMesh(prefix);
-
-    // All elements are identical squares/cubes with side length h
-    // const real_t h = image.GetCellSize();
-    // Use the same spacing for cell indices and the level count on every rank.
-    real_t h = Mpi::Root() ? pmesh.GetElementSize(0) : 0.0;
-    MPI_Bcast(&h, 1, MPITypeMap<real_t>::mpi_type, 0, pmesh.GetComm());
-
-    // If nlevels was not specified, coarsen until smallest dimension is 1
-    if (nlevels < 0)
+    const bool binary = frontend == "voxel";
+    MFEM_VERIFY(binary || frontend == "mfem", "--frontend expects mfem or voxel");
+    if (rhs == "auto") { rhs = frontend; }
+    MFEM_VERIFY(rhs == "voxel" || rhs == "mfem", "--rhs expects mfem, voxel, or auto");
+    MFEM_VERIFY(!binary || (order == 1 && rhs == "voxel"), "Binary voxel input requires Q1 and voxel RHS");
+    MFEM_VERIFY(rhs != "voxel" || order == 1, "Voxel RHS requires Q1");
+    MFEM_VERIFY(boundary_attribute >= 0 && order >= 1 && (nlevels == -1 || nlevels > 0),
+                "Invalid boundary attribute, order or level count");
+    const MPI_Comm comm = MPI_COMM_WORLD;
+    const double frontend_start = MPI_Wtime();
+    unique_ptr<ParMesh> mesh;
+    unique_ptr<H1_FECollection> fec;
+    unique_ptr<ParFiniteElementSpace> pfes;
+    unique_ptr<VoxelSpace> space;
+    int dim;
+    if (binary)
     {
-        Vector bb_min;
-        Vector bb_max;
-        pmesh.GetBoundingBox(bb_min, bb_max, 0);
-        Vector lengths(bb_max);
-        lengths -= bb_min;
-        real_t n = lengths.Min() / h;
-
-        nlevels = 0;
-        while (pow(2, nlevels) < n) { ++nlevels; }
-        // One more level than coarsenings
-        nlevels += 1;
-        
-        if (Mpi::Root()) { cout << "new nlevels: " << nlevels << endl; }
-    }
-
-    // Set up problem in parallel
-    report("Constructing parallel finite element space");
-    H1_FECollection fec(order, pmesh.Dimension());
-    const int vdim = elasticity ? pmesh.Dimension() : 1;
-    ParFiniteElementSpace pfes(&pmesh, &fec, vdim, Ordering::byVDIM);
-
-    Array<int> ess_dofs;
-    if (dirichlet)
-    {
-        pfes.GetBoundaryTrueDofs(ess_dofs);
-    }
-
-    report("Building fine voxel operator");
-    ConstantCoefficient one(1.0), lambda(3846.0), mu(5769.0);
-    ParBilinearForm a(&pfes);
-    // On affine voxels both integrands have degree at most 2*order per axis.
-    const auto &rule = IntRules.Get(pmesh.GetTypicalElementGeometry(), 2 * order);
-    if (elasticity)
-    {
-        auto *stiffness = new ElasticityIntegrator(lambda, mu);
-        stiffness->SetIntRule(&rule);
-        a.AddDomainIntegrator(stiffness);
-        a.AddDomainIntegrator(new VectorMassIntegrator(one, &rule));
+        report("Reading partitioned voxel input");
+        auto partition = VoxelPartition::Read(prefix, comm);
+        dim = partition.dim;
+        space = make_unique<VoxelSpace>(comm, std::move(partition), elasticity ? dim : 1);
     }
     else
     {
-        a.AddDomainIntegrator(new DiffusionIntegrator(&rule));
-        a.AddDomainIntegrator(new MassIntegrator(&rule));
+        report("Loading parallel mesh");
+        mesh = make_unique<ParMesh>(LoadParMesh(prefix));
+        dim = mesh->Dimension();
+        fec = make_unique<H1_FECollection>(order, dim);
+        pfes = make_unique<ParFiniteElementSpace>(mesh.get(), fec.get(), elasticity ? dim : 1,
+                                                   Ordering::byVDIM);
+        if (order == 1) { space = make_unique<VoxelSpace>(*pfes); }
     }
-    VoxelOperator voxel_op(a);
-
-    ParGridFunction x(&pfes);
+    const int vdim = elasticity ? dim : 1;
+    VoxelReference reference(dim, order, vdim);
+    unique_ptr<VoxelOperator> voxel_op;
+    vector<CellIndex> higher_order_cells;
+    if (space)
+    {
+        voxel_op = make_unique<VoxelOperator>(*space, reference, elasticity);
+        if (nlevels < 0) { nlevels = space->Levels(); }
+    }
+    else
+    {
+        // Higher orders retain the MFEM restriction and native element layout.
+        ConstantCoefficient one(1), lambda(3846), mu(5769);
+        ParBilinearForm a(pfes.get());
+        const auto &rule = IntRules.Get(mesh->GetTypicalElementGeometry(), 2*order);
+        if (elasticity)
+        {
+            auto *integrator = new ElasticityIntegrator(lambda, mu);
+            integrator->SetIntRule(&rule);
+            a.AddDomainIntegrator(integrator);
+            a.AddDomainIntegrator(new VectorMassIntegrator(one, &rule));
+        }
+        else
+        {
+            a.AddDomainIntegrator(new DiffusionIntegrator(&rule));
+            a.AddDomainIntegrator(new MassIntegrator(&rule));
+        }
+        voxel_op = make_unique<VoxelOperator>(a);
+        real_t h = Mpi::Root() ? mesh->GetElementSize(0) : 0;
+        MPI_Bcast(&h, 1, MPITypeMap<real_t>::mpi_type, 0, comm);
+        higher_order_cells = ComputeElementCells(*mesh, h);
+        if (nlevels < 0)
+        {
+            Vector lo, hi;
+            mesh->GetBoundingBox(lo, hi, 0);
+            hi -= lo;
+            nlevels = 1;
+            while (pow(2,nlevels-1) < hi.Min()/h) { ++nlevels; }
+        }
+    }
+    MFEM_VERIFY(nlevels <= 33, "Voxel lattice indices support at most 32 coarsenings");
+    if (Mpi::Root()) { cout << "Using " << nlevels << " levels" << endl; }
+    Array<int> ess_dofs;
+    if (dirichlet)
+    {
+        if (space) { space->EssentialDofs(ess_dofs, boundary_attribute); }
+        else if (!boundary_attribute) { pfes->GetBoundaryTrueDofs(ess_dofs); }
+        else
+        {
+            Array<int> marker(mesh->bdr_attributes.Size() ? mesh->bdr_attributes.Max() : 0);
+            marker = 0;
+            if (boundary_attribute <= marker.Size()) { marker[boundary_attribute-1] = 1; }
+            pfes->GetEssentialTrueDofs(marker, ess_dofs);
+        }
+    }
+    Vector x(voxel_op->Width()), b(voxel_op->Height()), force(vdim);
     x = 0.0;
-
-    report("Assembling right-hand side");
-    Vector force(vdim);
     force = 0.0;
-    force[vdim - 1] = -235.0;
-    VectorConstantCoefficient body_force(force);
-    ParLinearForm b(&pfes);
-    if (elasticity) { b.AddDomainIntegrator(new VectorDomainLFIntegrator(body_force)); }
-    else { b.AddDomainIntegrator(new DomainLFIntegrator(one)); }
-    b.UseFastAssembly(Device::Allows(Backend::DEVICE_MASK));
-    b.Assemble();
-
+    force[vdim-1] = elasticity ? -235.0 : 1.0;
+    report("Assembling right-hand side");
+    if (rhs == "voxel") { AssembleVoxelLoad(*space, force, b); }
+    else
+    {
+        ConstantCoefficient one(1);
+        VectorConstantCoefficient body_force(force);
+        ParLinearForm form(pfes.get());
+        if (elasticity) { form.AddDomainIntegrator(new VectorDomainLFIntegrator(body_force)); }
+        else { form.AddDomainIntegrator(new DomainLFIntegrator(one)); }
+        form.UseFastAssembly(true);
+        form.Assemble();
+        b = form;
+    }
     Operator *system = nullptr;
     Vector X, B;
-    report("Forming parallel linear system");
-    voxel_op.FormLinearSystem(ess_dofs, x, b, system, X, B);
+    voxel_op->FormLinearSystem(ess_dofs, x, b, system, X, B);
     unique_ptr<Operator> A(system);
+    const auto global_size = space ? space->GlobalSize() : pfes->GlobalTrueVSize();
+    if (space) { pfes.reset(); fec.reset(); mesh.reset(); }
 
-    //create reference mesh for fespace
-    Mesh reference_mesh = CreateReferenceMesh(pmesh.Dimension());
-    H1_FECollection reference_fec(order, reference_mesh.Dimension());
-    FiniteElementSpace reference_fes(&reference_mesh, &reference_fec, vdim, Ordering::byVDIM);
-
-    const double setup_start = timings ? MPI_Wtime() : 0.0;
-    // Create multigrid hierarchy
-    // Grid cell of each local element, computed from its coordinates
-    report("Mapping mesh elements to voxel cells");
-    vector<CellIndex> element_to_cell = ComputeElementCells(pmesh, h);
-
+    const double setup_start = MPI_Wtime();
+    report("Determining coarse cell ownership");
     auto graph_hierarchy = [&]()
     {
-        // Owner rank of each coarse grid cell on every coarse level: the lowest
-        // rank holding fine elements in the cell.
-        report("Determining coarse cell ownership");
-        CellOwnership ownership(MPI_COMM_WORLD, element_to_cell, nlevels);
-
+        CellOwnership ownership(comm, space ? space->Partition().cells : higher_order_cells, nlevels);
         report("Constructing fine voxel graph");
-        auto fine_graph = make_unique<VoxelGraph>(pfes, std::move(element_to_cell), reference_fes);
+        auto fine_graph = space ? make_unique<VoxelGraph>(*space, reference)
+            : make_unique<VoxelGraph>(*pfes, std::move(higher_order_cells), reference);
         report("Building multigrid graph hierarchy");
-        return VoxelGraphHierarchy(std::move(fine_graph), ess_dofs, nlevels,
-                                            ownership, reference_fes, voxel_op.GetElementMatrix(), *A, timings, method,
-                                   operator_method, first_coarse_smoother == "l1gs");
+        return VoxelGraphHierarchy(std::move(fine_graph), ess_dofs, nlevels, ownership,
+                reference, voxel_op->GetElementMatrix(), *A, timings, method, operator_method,
+                first_coarse_smoother == "l1gs");
     }();
 
     report("Setting up multigrid operators and smoothers");
@@ -246,7 +271,7 @@ int main(int argc, char *argv[])
     for (int level = 0; level < nlevels; level++)
     {
         operators[level] = &graph_hierarchy.GetParOperator(level);
-        const HYPRE_BigInt ndofs = level == nlevels - 1 ? pfes.GlobalTrueVSize()
+        const HYPRE_BigInt ndofs = level == nlevels - 1 ? global_size
             : graph_hierarchy.GetGlobalCoarseSize(level);
         if (Mpi::Root()) { cout << "Level " << level << ": " << ndofs << " DOFs" << endl; }
 
@@ -263,7 +288,7 @@ int main(int argc, char *argv[])
             diagonal, graph_hierarchy.GetEssentialTrueDofs(level));
         ProductOperator scaled(jacobi[level].get(), &op, false, false);
         Vector eigenvector(op.Width());
-        const real_t lambda = PowerMethod(pfes.GetComm()).EstimateLargestEigenvalue(scaled, eigenvector);
+        const real_t lambda = PowerMethod(comm).EstimateLargestEigenvalue(scaled, eigenvector);
         // MFEM's original first-kind window and Lottes's fourth-kind interval
         // use the same padded upper estimate of rho(D^{-1} A).
         const real_t lower = kind == ChebyshevKind::Fourth ? 0.0 : 0.3 * lambda;
@@ -280,7 +305,7 @@ int main(int argc, char *argv[])
     unique_ptr<TrueResidualController> controller;
     if (true_rtol > 0)
     {
-        controller = make_unique<TrueResidualController>(*A, B, pfes.GetComm(), true_rtol);
+        controller = make_unique<TrueResidualController>(*A, B, comm, true_rtol);
         cg.SetController(*controller);
         cg.SetRelTol(0.0);
     }
@@ -293,18 +318,15 @@ int main(int argc, char *argv[])
     cg.Mult(B, X);
     if (timings)
     {
-        double elapsed[] = {solve_start - setup_start, MPI_Wtime() - solve_start};
-        double maxima[2];
-        MPI_Reduce(elapsed, maxima, 2, MPI_DOUBLE, MPI_MAX, 0, pfes.GetComm());
-        const real_t residual = RelativeResidual(*A, B, X, pfes.GetComm());
+        double elapsed[] = {solve_start - setup_start, MPI_Wtime() - solve_start, solve_start - frontend_start};
+        double maxima[3];
+        MPI_Reduce(elapsed, maxima, 3, MPI_DOUBLE, MPI_MAX, 0, comm);
+        const real_t residual = RelativeResidual(*A, B, X, comm);
         if (Mpi::Root())
         {
+            cout << "Input to CG (s) " << maxima[2] << '\n';
             cout << "Multigrid setup (s) " << maxima[0] << "\nCG solve (s) " << maxima[1] << '\n';
             cout << "Final relative residual " << residual << '\n';
         }
     }
-
-    // voxel_op.RecoverFEMSolution(X,b,x);
-    // x.SaveAsOne("sol.gf");
-    // pmesh.SaveAsOne("mesh.mesh");
 }

@@ -17,7 +17,7 @@ public:
     // ownership gives the rank that coarsens each coarse grid cell.
     VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph, Array<int> &fine_ess_dofs, int nlevels,
                         const CellOwnership &ownership,
-                        FiniteElementSpace &reference_fes,
+                        const VoxelReference &reference_fes,
                         const DenseMatrix &element_matrix, Operator &fine_A,
                         bool timings = false, Coarsening coarsening = Coarsening::Graph,
                         CoarseOperator operator_method = CoarseOperator::Galerkin,
@@ -73,19 +73,11 @@ private:
     // Constrained finest-level operator, owned by the caller.
     Operator &fine_A;
 
-    FiniteElementSpace &reference_fes;
+    const VoxelReference &reference_fes;
     DenseTensor local_prolongation;
-
-    // Builds the local prolongation matrices obtained by refining a single
-    // element.
-    void CreateLocalProlongation(int dim);
 
     // Interpolate each owned fine true dof using a child stencil and its
     // parent's global columns.
     unique_ptr<HypreParMatrix> CreateProlongation(
         const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph, bool compact);
 };
-
-// Builds the mesh which contains all neighbor information for a single element.
-// In a 2D mesh, this is the 3x3 square. For a 3D mesh, this is the 3x3x3 cube.
-Mesh CreateReferenceMesh(int dim);

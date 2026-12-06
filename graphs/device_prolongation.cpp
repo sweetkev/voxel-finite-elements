@@ -1,3 +1,4 @@
+#include "halo.hpp"
 #include "device_prolongation.hpp"
 #include "general/forall.hpp"
 #include "general/scan.hpp"
@@ -84,7 +85,8 @@ DeviceProlongation::DeviceProlongation(const VoxelGraph &coarse, const VoxelGrap
     std::copy_n(values.GetData(), values.Size(), weights.HostWrite());
     if (build_halo)
     {
-        halo = BuildGhostGather(coarse, colmap.GetData(), colmap.Size());
+        halo = BuildGhostGather(coarse.GetComm(), coarse.GlobalTrueSize(), coarse.TruePartition(),
+                                colmap.GetData(), colmap.Size());
         ghosts.SetSize(colmap.Size());
         ghosts.UseDevice(true);
     }
