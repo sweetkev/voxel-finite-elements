@@ -1,5 +1,5 @@
 #include "voxel_graph_hierarchy.hpp"
-#include "first_coarse_operator.hpp"
+#include "element_block_operator.hpp"
 #include "galerkin_setup.hpp"
 #include "mfem.hpp"
 #include "voxel_graph.hpp"
@@ -169,7 +169,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
 
     ess_true_dofs.resize(nlevels);
     prolongations.resize(nlevels - 1);
-    coarse_matrices.resize(nlevels - 1);
+    coarse_operators.resize(nlevels - 1);
     ess_true_dofs.back() = fine_ess_dofs;
     int constrained = fine_ess_dofs.Size() > 0;
     MPI_Allreduce(MPI_IN_PLACE, &constrained, 1, MPI_INT, MPI_LOR, fine_graph->GetComm());
@@ -180,8 +180,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
         full_voxel_matrix = element_matrix;
         full_voxel_matrix.HostRead(); // reference child projections use host dense algebra
     }
-    const FirstCoarseOperator *patterns = nullptr;
-    DenseTensor element_blocks;
+    const ElementBlockOperator *fine_blocks = nullptr;
     vector<double> times(3 * (nlevels - 1));
     for (int i = nlevels - 2; i >= 0; --i)
     {
@@ -222,32 +221,38 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
             else { prolongations[i] = transfer->Assemble(); }
         }
         const double transfer_end = MPI_Wtime();
-        if (operator_method == CoarseOperator::Galerkin && i == nlevels - 2)
+        unique_ptr<HypreParMatrix> matrix;
+        if (operator_method == CoarseOperator::Galerkin)
         {
-            auto apply = make_unique<FirstCoarseOperator>(*coarse_graph, *fine_graph,
-                reference_fes.GetVDim(), element_matrix, local_prolongation);
-            if (i == 0)
+            Array<int> ids;
+            DenseTensor blocks;
+            if (fine_blocks)
             {
-                coarse_matrices[i] = AssembleBlockMatrix(*coarse_graph, apply->Blocks(), &apply->ElementBlocks());
+                const auto &fine_ids = fine_blocks->ElementBlocks();
+                blocks = CoarsenElementBlocks(*coarse_graph, *fine_graph, fine_blocks->Blocks(),
+                                              fine_ids.Size() ? &fine_ids : nullptr, local_prolongation);
             }
             else
             {
-                patterns = apply.get();
-                first_coarse_apply = std::move(apply);
+                blocks = CoarsenUniformElementBlocks(*coarse_graph, *fine_graph, element_matrix,
+                                                     local_prolongation, ids);
+            }
+            if (i == 0)
+            {
+                matrix = AssembleBlockMatrix(*coarse_graph, blocks, ids.Size() ? &ids : nullptr);
+            }
+            else
+            {
+                auto op = make_unique<ElementBlockOperator>(*coarse_graph, reference_fes.GetVDim(),
+                                                            std::move(blocks), std::move(ids));
+                fine_blocks = op.get();
+                coarse_operators[i] = std::move(op);
                 if (constrained)
                 {
-                    first_coarse_apply = make_unique<ConstrainedOperator>(
-                        first_coarse_apply.release(), ess_true_dofs[i], true, Operator::DIAG_ONE);
+                    coarse_operators[i] = make_unique<ConstrainedOperator>(
+                        coarse_operators[i].release(), ess_true_dofs[i], true, Operator::DIAG_ONE);
                 }
             }
-        }
-        else if (operator_method == CoarseOperator::Galerkin)
-        {
-            const bool from_table = i == nlevels - 3;
-            element_blocks = CoarsenElementBlocks(*coarse_graph, *fine_graph,
-                from_table ? patterns->Blocks() : element_blocks,
-                from_table ? &patterns->ElementBlocks() : nullptr, local_prolongation);
-            coarse_matrices[i] = AssembleBlockMatrix(*coarse_graph, element_blocks);
         }
         else
         {
@@ -262,11 +267,12 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
             full_voxel_matrix.Swap(next);
             const int n = full_voxel_matrix.Height();
             DenseTensor block(full_voxel_matrix.Data(), n, n, 1);
-            coarse_matrices[i] = AssembleBlockMatrix(*coarse_graph, block);
+            matrix = AssembleBlockMatrix(*coarse_graph, block);
         }
-        if (constrained && coarse_matrices[i])
+        if (matrix)
         {
-            coarse_matrices[i]->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE);
+            if (constrained) { matrix->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE); }
+            coarse_operators[i] = std::move(matrix);
         }
         fine_graph = std::move(coarse_graph);
         times[3*i] = graph_end - start;

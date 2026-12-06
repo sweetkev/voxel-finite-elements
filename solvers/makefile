@@ -22,7 +22,7 @@ VOXEL_OBJS := $(VOXEL_SRCS:%.cpp=$(BUILD_DIR)/%.o)
 
 GRAPH_SRCS := \
 	graphs/voxel_graph.cpp \
-	graphs/first_coarse_operator.cpp \
+	graphs/element_block_operator.cpp \
 	graphs/galerkin_setup.cpp \
 	graphs/stencil_prolongation.cpp \
 	graphs/coarse_adjacency.cpp \

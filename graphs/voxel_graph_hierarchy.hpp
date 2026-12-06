@@ -27,20 +27,17 @@ public:
     // level this is fine_A.
     Operator &GetParOperator(int level)
     {
-        if (level == (int)coarse_matrices.size()) { return fine_A; }
-        if (first_coarse_apply && level == (int)coarse_matrices.size() - 1)
-        {
-            return *first_coarse_apply;
-        }
-        return GetCoarseMatrix(level);
+        if (level == (int)coarse_operators.size()) { return fine_A; }
+        return *coarse_operators[level];
     }
 
     HypreParMatrix &GetCoarseMatrix(int level)
     {
-        MFEM_ASSERT(level >= 0 && level < (int)coarse_matrices.size(),
+        MFEM_ASSERT(level >= 0 && level < (int)coarse_operators.size(),
                     "Expected an assembled coarse level.");
-        MFEM_VERIFY(coarse_matrices[level], "Matrix-free level was built without an assembled matrix.");
-        return *coarse_matrices[level];
+        auto *matrix = dynamic_cast<HypreParMatrix *>(coarse_operators[level].get());
+        MFEM_VERIFY(matrix, "Matrix-free level was built without an assembled matrix.");
+        return *matrix;
     }
 
     // BoomerAMG on the assembled bottom level.
@@ -67,9 +64,7 @@ private:
     vector<unique_ptr<HypreParMatrix>> prolongations;
     unique_ptr<StencilProlongation> finest_transfer;
     unique_ptr<RectangularConstrainedOperator> constrained_transfer;
-    vector<unique_ptr<HypreParMatrix>> coarse_matrices;
-    // Matrix-free first Galerkin coarsening for matrix-free applies.
-    unique_ptr<Operator> first_coarse_apply;
+    vector<unique_ptr<Operator>> coarse_operators;
     // Constrained finest-level operator, owned by the caller.
     Operator &fine_A;
 

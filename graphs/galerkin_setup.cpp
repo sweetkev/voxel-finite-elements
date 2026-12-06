@@ -83,6 +83,70 @@ void ExchangeBlocks(MPI_Comm comm, const vector<int> &send_sizes, const vector<i
 }
 }
 
+DenseTensor CoarsenUniformElementBlocks(const VoxelGraph &coarse, const VoxelGraph &fine,
+                                       const DenseMatrix &fine_matrix,
+                                       const DenseTensor &child_prolongation, Array<int> &element_blocks)
+{
+    // A parent ID denotes a connected component, including on rank boundaries.
+    // Send child positions to that component's owner before assigning a local table index.
+    int ranks;
+    MPI_Comm_size(coarse.GetComm(), &ranks);
+    vector<vector<int>> outgoing(ranks);
+    const int first = coarse.GlobalElementNumber(0);
+    element_blocks.SetSize(coarse.Size());
+    element_blocks = 0;
+    for (int e = 0; e < fine.Size(); ++e)
+    {
+        const int parent = fine.GetFineToCoarseElementMap()[e];
+        const int bit = 1 << ChildIndex(fine.GetElementCell(e));
+        if (parent >= first && parent < first + coarse.Size())
+        {
+            element_blocks[parent-first] |= bit;
+        }
+        else
+        {
+            auto &message = outgoing[coarse.ElementRank(parent)];
+            message.push_back(parent);
+            message.push_back(bit);
+        }
+    }
+    vector<int> counts;
+    const auto received = Exchange(coarse.GetComm(), outgoing, counts);
+    for (size_t i = 0; i < received.size(); i += 2)
+    {
+        element_blocks[received[i]-first] |= received[i+1];
+    }
+
+    const int nchildren = child_prolongation.SizeK();
+    vector<int> ids(1 << nchildren, -1), masks;
+    for (int &mask : element_blocks)
+    {
+        MFEM_VERIFY(mask != 0, "Coarse component has no children.");
+        if (ids[mask] < 0)
+        {
+            ids[mask] = masks.size();
+            masks.push_back(mask);
+        }
+        mask = ids[mask];
+    }
+    vector<DenseMatrix> contributions(nchildren);
+    for (int j = 0; j < nchildren; ++j)
+    {
+        RAP(fine_matrix, child_prolongation(j), contributions[j]);
+    }
+    DenseTensor blocks(fine_matrix.Height(), fine_matrix.Width(), masks.size());
+    blocks = 0.0;
+    for (size_t i = 0; i < masks.size(); ++i)
+    {
+        auto &block = blocks(i);
+        for (int j = 0; j < nchildren; ++j)
+        {
+            if (masks[i] & (1 << j)) { block += contributions[j]; }
+        }
+    }
+    return blocks;
+}
+
 DenseTensor CoarsenElementBlocks(const VoxelGraph &coarse, const VoxelGraph &fine,
                                  const DenseTensor &fine_blocks, const Array<int> *ids,
                                  const DenseTensor &prolongation)

@@ -175,7 +175,7 @@ void CheckInterpolation(int dim, int order)
 void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
                    ParFiniteElementSpace &fes, HypreParMatrix &fine)
 {
-    const int levels = 3;
+    const int levels = 4;
     const auto &cells = space.Partition().cells;
     CellOwnership owners(space.Comm(), cells, levels);
     Array<int> essential;

@@ -1,77 +1,27 @@
 #include "halo.hpp"
-#include "first_coarse_operator.hpp"
+#include "element_block_operator.hpp"
 #include "general/forall.hpp"
 
-FirstCoarseOperator::FirstCoarseOperator(const VoxelGraph &coarse, const VoxelGraph &fine,
-                                         int vdim_, const DenseMatrix &fine_matrix,
-                                         const DenseTensor &child_prolongation)
-    : Operator(coarse.TrueSize()), vdim(vdim_), nodes_per_element(fine_matrix.Width()/vdim),
-      element_blocks(coarse.Size()), element_nodes(coarse.Size()*nodes_per_element),
-      element_x(coarse.Size()*fine_matrix.Width()), element_y(element_x.Size())
+ElementBlockOperator::ElementBlockOperator(const VoxelGraph &graph, int vdim_,
+                                           DenseTensor blocks_, Array<int> element_blocks_)
+    : Operator(graph.TrueSize()), vdim(vdim_), blocks(std::move(blocks_)),
+      element_blocks(std::move(element_blocks_))
 {
     MFEM_VERIFY(vdim >= 1 && vdim <= 3, "Expected a scalar, 2D, or 3D vector field.");
-    // A parent ID denotes a connected component, including on rank boundaries.
-    // Send child positions to that component's owner before assigning a local table index.
-    int ranks;
-    MPI_Comm_size(coarse.GetComm(), &ranks);
-    vector<vector<int>> outgoing(ranks);
-    const int first = coarse.GlobalElementNumber(0);
-    element_blocks = 0;
-    for (int e = 0; e < fine.Size(); ++e)
-    {
-        const int parent = fine.GetFineToCoarseElementMap()[e];
-        const int bit = 1 << ChildIndex(fine.GetElementCell(e));
-        if (parent >= first && parent < first + coarse.Size())
-        {
-            element_blocks[parent-first] |= bit;
-        }
-        else
-        {
-            auto &message = outgoing[coarse.ElementRank(parent)];
-            message.push_back(parent);
-            message.push_back(bit);
-        }
-    }
-    vector<int> counts;
-    const auto received = Exchange(coarse.GetComm(), outgoing, counts);
-    for (size_t i = 0; i < received.size(); i += 2)
-    {
-        element_blocks[received[i]-first] |= received[i+1];
-    }
-
-    const int nchildren = child_prolongation.SizeK();
-    vector<int> ids(1 << nchildren, -1), masks;
-    for (int &mask : element_blocks)
-    {
-        MFEM_VERIFY(mask != 0, "Coarse component has no children.");
-        if (ids[mask] < 0)
-        {
-            ids[mask] = masks.size();
-            masks.push_back(mask);
-        }
-        mask = ids[mask];
-    }
-    vector<DenseMatrix> contributions(nchildren);
-    for (int j = 0; j < nchildren; ++j)
-    {
-        RAP(fine_matrix, child_prolongation(j), contributions[j]);
-    }
-    blocks.SetSize(fine_matrix.Height(), fine_matrix.Width(), masks.size());
-    blocks = 0.0;
-    for (size_t i = 0; i < masks.size(); ++i)
-    {
-        auto &block = blocks(i);
-        for (int j = 0; j < nchildren; ++j)
-        {
-            if (masks[i] & (1 << j)) { block += contributions[j]; }
-        }
-    }
-    BuildHalo(coarse);
+    const int n = blocks.SizeI();
+    MFEM_VERIFY(n > 0 && n == blocks.SizeJ() && n % vdim == 0, "Invalid element block dimensions.");
+    MFEM_VERIFY(element_blocks.Size() ? element_blocks.Size() == graph.Size()
+                                      : blocks.SizeK() == graph.Size(), "Invalid element block count.");
+    nodes_per_element = n/vdim;
+    element_nodes.SetSize(graph.Size()*nodes_per_element);
+    element_x.SetSize(graph.Size()*n);
+    element_y.SetSize(element_x.Size());
+    BuildHalo(graph);
     element_x.UseDevice(true);
     element_y.UseDevice(true);
 }
 
-void FirstCoarseOperator::BuildHalo(const VoxelGraph &coarse)
+void ElementBlockOperator::BuildHalo(const VoxelGraph &coarse)
 {
     // Number locally owned nodes first, followed by one slot per ghost node.
     // Only the latter participate in the Boolean halo gather and its transpose.
@@ -142,13 +92,13 @@ void ApplyBlocks(int size, const Array<int> &element_blocks, const DenseTensor &
 {
     const int n = FixedSize ? FixedSize : size;
     const auto *local_x = element_x.Read();
-    const auto *ids = element_blocks.Read();
+    const auto *ids = element_blocks.Size() ? element_blocks.Read() : nullptr;
     const auto *matrices = blocks.Read();
     auto *local_y = element_y.Write();
     mfem::forall(element_y.Size(), [=] MFEM_HOST_DEVICE (int i)
     {
         const int e = i/n;
-        const auto *row = matrices + ids[e]*n*n + i%n;
+        const auto *row = matrices + (ids ? ids[e] : e)*n*n + i%n;
         real_t sum = 0.0;
         for (int j = 0; j < n; ++j) { sum += row[j*n]*local_x[e*n+j]; }
         local_y[i] = sum;
@@ -185,7 +135,7 @@ void ScatterNodes(int ndofs, int owned, const Table &node_to_element_dofs,
 }
 
 template<int VDim, int FixedNodes>
-void FirstCoarseOperator::ApplyElements(const Vector &x, Vector &y, real_t scale, bool add) const
+void ElementBlockOperator::ApplyElements(const Vector &x, Vector &y, real_t scale, bool add) const
 {
     const int owned = height/VDim;
     GatherNodes<VDim, FixedNodes>(nodes_per_element, owned, element_nodes, x, ghost_x, element_x);
@@ -194,7 +144,7 @@ void FirstCoarseOperator::ApplyElements(const Vector &x, Vector &y, real_t scale
                                    element_y, y, ghost_y, scale, add);
 }
 
-void FirstCoarseOperator::Apply(const Vector &x, Vector &y, real_t scale, bool add) const
+void ElementBlockOperator::Apply(const Vector &x, Vector &y, real_t scale, bool add) const
 {
     if (halo) { halo->Mult(x, ghost_x); }
     // Specialize the eight-node 3D Q1 kernels for elasticity and Poisson.
@@ -206,14 +156,14 @@ void FirstCoarseOperator::Apply(const Vector &x, Vector &y, real_t scale, bool a
     if (halo) { halo->AddMultTranspose(ghost_y, y); }
 }
 
-void FirstCoarseOperator::AssembleDiagonal(Vector &diagonal) const
+void ElementBlockOperator::AssembleDiagonal(Vector &diagonal) const
 {
     const int nd = nodes_per_element;
     const int components = vdim;
     const int n = nd*components;
     const int *offsets = node_to_element_dofs.ReadI();
     const int *incident = node_to_element_dofs.ReadJ();
-    const int *ids = element_blocks.Read();
+    const int *ids = element_blocks.Size() ? element_blocks.Read() : nullptr;
     const auto *matrices = blocks.Read();
     const int owned_dofs = height;
     diagonal.SetSize(height);
@@ -227,7 +177,8 @@ void FirstCoarseOperator::AssembleDiagonal(Vector &diagonal) const
         {
             const int i = incident[k];
             const int j = i%nd + component*nd;
-            sum += matrices[ids[i/nd]*n*n + (n+1)*j];
+            const int e = i/nd;
+            sum += matrices[(ids ? ids[e] : e)*n*n + (n+1)*j];
         }
         if (dof < owned_dofs) { output[dof] = sum; }
         else { outgoing[dof-owned_dofs] = sum; }

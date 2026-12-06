@@ -117,12 +117,13 @@ interfaces and distributed numbering use host buffers. Single-rank runs skip
 the ownership directory.
 
 The first Galerkin level stores one element matrix per occupied-child pattern
-and one table index per graph component. Chebyshev applies this table directly.
-If this level is the bottom grid, BoomerAMG uses an assembled matrix. The finest
-transfer uses compact interpolation stencils for both problems and shares them
-across displacement components in elasticity. Deeper levels project dense
-element blocks and assemble true-DOF operators with HYPRE. Each rank sums
-contributions to a remote parent before sending the block to its owner.
+and one table index per graph component. Deeper Galerkin levels project one
+dense block per element. Each rank sums contributions to a remote parent
+before sending the block to its owner. Chebyshev applies the element blocks
+directly on every intermediate Galerkin level. The coarsest level assembles a
+HYPRE matrix for BoomerAMG. The finest transfer uses compact interpolation
+stencils for both problems and shares them across displacement components in
+elasticity.
 
 For a four-part mesh on a Slurm GPU node, bind one visible GPU per rank:
 

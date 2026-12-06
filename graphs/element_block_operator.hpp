@@ -2,14 +2,13 @@
 
 #include "voxel_graph.hpp"
 
-// Galerkin apply on the first coarsening of a uniform voxel operator.
-// Element matrices are shared by graph components with the same child mask.
-class FirstCoarseOperator : public Operator
+// Apply symmetric element blocks on the graph's true dofs. An empty index
+// array means that each element owns its block in element order.
+class ElementBlockOperator : public Operator
 {
 public:
-    FirstCoarseOperator(const VoxelGraph &coarse, const VoxelGraph &fine,
-                        int vdim, const DenseMatrix &fine_matrix,
-                        const DenseTensor &child_prolongation);
+    ElementBlockOperator(const VoxelGraph &graph, int vdim, DenseTensor blocks,
+                         Array<int> element_blocks = {});
 
     const Array<int> &ElementBlocks() const { return element_blocks; }
     const DenseTensor &Blocks() const { return blocks; }
