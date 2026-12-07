@@ -15,9 +15,7 @@ class VoxelGraphHierarchy
 public:
     // The finest level uses the shared voxel element matrix,
     // and coarser levels use either Galerkin or full-voxel element matrices.
-    // ownership gives the rank that coarsens each coarse grid cell.
     VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph, Array<int> &fine_ess_dofs, int nlevels,
-                        const CellOwnership &ownership,
                         const VoxelReference &reference_fes,
                         const DenseMatrix &element_matrix, Operator &fine_A,
                         Coarsening coarsening = Coarsening::Graph,
@@ -40,7 +38,7 @@ public:
         return *matrix;
     }
 
-    // BoomerAMG on the assembled bottom level.
+    // BoomerAMG on the coarsest level.
     unique_ptr<Solver> CreateCoarseSolver();
 
     // Parallel prolongation from level to level + 1 (true dofs to true dofs),

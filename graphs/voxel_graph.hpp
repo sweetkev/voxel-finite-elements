@@ -43,7 +43,7 @@ public:
     VoxelGraph CoarsenGraph(const CellOwnership &ownership, int coarse_level);
 
     // One element per occupied parent cell. All touching parents share DOFs.
-    VoxelGraph CoarsenNaive(const CellOwnership &ownership, int coarse_level);
+    VoxelGraph CoarsenNaive();
 
     // Global number of local element e. Elements are numbered contiguously by
     // rank (like the values in CSR format).
@@ -93,6 +93,9 @@ public:
 
     const CellIndex &GetElementCell(int e) const { return Cells()[e]; }
 
+    const vector<CellIndex> &Cells() const
+    { return space ? space->Partition().cells : element_to_cell; }
+
     int Size() const { return Cells().size(); }
 
 private:
@@ -112,8 +115,6 @@ private:
     mutable Table graph;
     mutable Table off_rank_neighbors;
     vector<CellIndex> element_to_cell;
-    const vector<CellIndex> &Cells() const
-    { return space ? space->Partition().cells : element_to_cell; }
 
     // Fine-to-coarse element map. This is the "labeling" of each fine element
     // that determines which coarse element it belongs to (global coarse

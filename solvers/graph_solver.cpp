@@ -3,7 +3,6 @@
 #include "voxel_graph.hpp"
 #include "voxel_operator.hpp"
 #include "voxel_graph_hierarchy.hpp"
-#include "cell_ownership.hpp"
 
 using namespace mfem;
 using namespace std;
@@ -214,15 +213,13 @@ int main(int argc, char *argv[])
     if (space) { pfes.reset(); fec.reset(); mesh.reset(); }
 
     const double setup_start = MPI_Wtime();
-    report("Determining coarse cell ownership");
     auto graph_hierarchy = [&]()
     {
-        CellOwnership ownership(comm, space ? space->Partition().cells : higher_order_cells, nlevels);
         report("Constructing fine voxel graph");
         auto fine_graph = space ? make_unique<VoxelGraph>(*space, reference)
             : make_unique<VoxelGraph>(*pfes, std::move(higher_order_cells), reference);
         report("Building multigrid graph hierarchy");
-        return VoxelGraphHierarchy(std::move(fine_graph), ess_dofs, nlevels, ownership,
+        return VoxelGraphHierarchy(std::move(fine_graph), ess_dofs, nlevels,
                 reference, voxel_op->GetElementMatrix(), *A, method, operator_method);
     }();
 
@@ -287,7 +284,7 @@ int main(int argc, char *argv[])
         cg.SetController(*controller);
         cg.SetRelTol(0.0);
     }
-    cg.SetMaxIter(2000);
+    cg.SetMaxIter(20000);
     cg.SetPrintLevel(1);
     cg.SetOperator(graph_hierarchy.GetParOperator(nlevels - 1));
     cg.SetPreconditioner(mg);

@@ -1,5 +1,7 @@
 #include "voxel_graph_hierarchy.hpp"
 #include "voxel_operator.hpp"
+#include "galerkin_setup.hpp"
+#include "element_block_operator.hpp"
 #include <map>
 #include <set>
 
@@ -177,12 +179,11 @@ void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
 {
     const int levels = 4;
     const auto &cells = space.Partition().cells;
-    CellOwnership owners(space.Comm(), cells, levels);
     Array<int> essential;
     DenseMatrix element;
     ref.ElementMatrix(space.Partition().h, space.Components() > 1, element);
     VoxelGraphHierarchy hierarchy(make_unique<VoxelGraph>(fes, cells, ref), essential,
-                                 levels, owners, ref, element, fine);
+                                 levels, ref, element, fine);
     auto check = [&](const char *name, const Vector &actual, const Vector &expected)
     {
         Vector error(actual);
@@ -241,7 +242,7 @@ void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
         for (int i = 0; i < fine.Height(); i += 2) { essential.Append(i); }
     }
     VoxelGraphHierarchy constrained(make_unique<VoxelGraph>(fes, cells, ref), essential,
-                                    levels, owners, ref, element, fine);
+                                    levels, ref, element, fine);
     for (int level = levels-2; level >= 0; --level)
     {
         auto &P = hierarchy.GetParProlongation(level);
@@ -279,19 +280,18 @@ void CheckRediscretization(const VoxelSpace &space, const VoxelReference &ref,
 {
     const auto &part = space.Partition();
     const int levels = 3, vd = space.Components();
-    CellOwnership owners(space.Comm(), part.cells, levels);
     DenseMatrix element;
     ref.ElementMatrix(part.h, vd > 1, element);
     element.ReadWrite(); // the reference matrix can arrive in device memory
     Array<int> essential;
     auto graph = make_unique<VoxelGraph>(fes, part.cells, ref);
     VoxelGraphHierarchy hierarchy(make_unique<VoxelGraph>(fes, part.cells, ref),
-                                 essential, levels, owners, ref, element, fine,
+                                 essential, levels, ref, element, fine,
                                  Coarsening::Naive, CoarseOperator::Rediscretized);
     double h = part.h;
     for (int level = levels-2; level >= 0; --level)
     {
-        graph = make_unique<VoxelGraph>(graph->CoarsenNaive(owners,level));
+        graph = make_unique<VoxelGraph>(graph->CoarsenNaive());
         h *= 2;
         auto &op = hierarchy.GetParOperator(level);
         Vector x(op.Width()), ax(op.Height());
@@ -301,6 +301,34 @@ void CheckRediscretization(const VoxelSpace &space, const VoxelReference &ref,
         const auto volume = graph->GlobalNE()*pow(h,part.dim);
         MFEM_VERIFY(abs(energy-volume) < 1e-8*volume, "Full-voxel mass energy " << energy << " (expected " << volume
                     << ", level " << level << ", dim " << part.dim << ", components " << vd << ")");
+
+        if (level == 0) { continue; }
+        const auto &apply = dynamic_cast<const ElementBlockOperator&>(op);
+        MFEM_VERIFY(apply.Blocks().SizeK() == 1 && apply.ElementBlocks().Size() == 0,
+                    "Expected one shared rediscretized block");
+        DenseMatrix direct;
+        ref.ElementMatrix(h,vd > 1,direct);
+        DenseTensor block(direct.Data(),direct.Height(),direct.Width(),1);
+        auto assembled = AssembleBlockMatrix(*graph,block);
+        Vector expected(x.Size());
+        x.Randomize(27+Mpi::WorldRank());
+        assembled->Mult(x,expected);
+        op.Mult(x,ax);
+        auto check = [&]()
+        {
+            ax -= expected;
+            MFEM_VERIFY(ax.Normlinf() < 1e-9*(1+expected.Normlinf()),
+                        "Rediscretized operator differs from full-voxel assembly");
+        };
+        check();
+        ax = 1.0;
+        op.AddMult(x,ax,0.5);
+        expected *= 0.5;
+        expected += 1.0;
+        check();
+        op.AssembleDiagonal(ax);
+        assembled->AssembleDiagonal(expected);
+        check();
     }
 }
 

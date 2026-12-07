@@ -1,6 +1,7 @@
 #include "voxel_graph.hpp"
 #include "coarse_adjacency.hpp"
 #include <set>
+#include <map>
 
 namespace
 {
@@ -112,6 +113,42 @@ void CheckQuotient(const Topology &fine, const Topology &coarse, const vector<in
         }
     }
 }
+
+void CheckNaiveHierarchy(const VoxelSpace &space, const VoxelReference &ref, int nc)
+{
+    auto graph = make_unique<VoxelGraph>(space,ref);
+    for (int level = 3; level >= 0; --level)
+    {
+        auto next = make_unique<VoxelGraph>(graph->CoarsenNaive());
+        const auto parent = Gather(space.Comm(),graph->GetFineToCoarseElementMap());
+        const auto fine = Collect(*graph,nc), coarse = Collect(*next,nc);
+        map<array<int,3>,int> owner;
+        for (int e = 0; e < graph->GlobalNE(); ++e)
+        {
+            const auto cell = AncestorCell(fine.cells[e],1,0);
+            const int p = parent[e];
+            MFEM_VERIFY(p >= 0 && p < next->GlobalNE() && coarse.cells[p] == cell,
+                        "Incorrect naive parent map");
+            owner.emplace(cell.ijk,graph->ElementRank(e)); // in increasing rank order
+        }
+        MFEM_VERIFY(owner.size() == coarse.cells.size(),"Duplicate naive parent");
+        for (int e = 0; e < next->GlobalNE(); ++e)
+        {
+            const auto &cell = coarse.cells[e];
+            MFEM_VERIFY(next->ElementRank(e) == owner.at(cell.ijk),"Incorrect parent owner");
+            set<int> neighbors;
+            for (int j = 0; j < next->GlobalNE(); ++j)
+            {
+                bool touches = e != j;
+                for (int d = 0; d < 3; ++d)
+                { touches &= abs(cell[d]-coarse.cells[j][d]) <= 1; }
+                if (touches) { neighbors.insert(j); }
+            }
+            MFEM_VERIFY(neighbors == coarse.edges[e],"Incorrect naive adjacency");
+        }
+        graph = std::move(next);
+    }
+}
 }
 
 // Exercise a quotient row with more than 64 neighbors, including ghosts.
@@ -164,6 +201,7 @@ void CheckGraphHierarchy(int dim, bool sparse)
     { if (e%active == rank) { p.cells.push_back(points[e]); } }
     VoxelSpace space(comm,std::move(p),1);
     VoxelReference ref(dim,1,1);
+    CheckNaiveHierarchy(space,ref,nc);
     CellOwnership ownership(comm,space.Partition().cells,5);
     auto graph = make_unique<VoxelGraph>(space,ref);
     auto fine = Collect(*graph,nc);

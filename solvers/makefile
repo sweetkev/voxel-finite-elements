@@ -26,7 +26,7 @@ GRAPH_SRCS := \
 	graphs/galerkin_setup.cpp \
 	graphs/stencil_prolongation.cpp \
 	graphs/coarse_adjacency.cpp \
-	graphs/first_coarsening.cpp \
+	graphs/voxel_coarsening.cpp \
 	graphs/components.cpp \
 	graphs/voxel_graph_hierarchy.cpp \
 	graphs/cell_ownership.cpp

@@ -158,13 +158,17 @@ HypreParMatrix &VoxelGraphHierarchy::GetParProlongation(int level)
 VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                     Array<int> &fine_ess_dofs,
                     int nlevels,
-                    const CellOwnership &ownership,
                     const VoxelReference &reference_fes_,
                     const DenseMatrix &element_matrix, Operator &fine_A_,
                     Coarsening coarsening, CoarseOperator operator_method)
                     : fine_A(fine_A_),
                       reference_fes(reference_fes_)
 {
+    unique_ptr<CellOwnership> ownership;
+    if (coarsening == Coarsening::Graph)
+    {
+        ownership = make_unique<CellOwnership>(fine_graph->GetComm(), fine_graph->Cells(), nlevels);
+    }
     reference_fes.ChildInterpolation(local_prolongation);
 
     ess_true_dofs.resize(nlevels);
@@ -186,7 +190,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
     {
         const double start = MPI_Wtime();
         auto coarse_graph = make_unique<VoxelGraph>(coarsening == Coarsening::Naive
-            ? fine_graph->CoarsenNaive(ownership, i) : fine_graph->CoarsenGraph(ownership, i));
+            ? fine_graph->CoarsenNaive() : fine_graph->CoarsenGraph(*ownership, i));
 #if defined(HYPRE_USING_CUSPARSE) && MFEM_HYPRE_VERSION == 30100
         // With HYPRE 3.1 and cuSPARSE (CUDA 12.9), SpMV can lose the
         // diagonal contribution on a rank owning a single coarse row.
@@ -221,11 +225,10 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
             else { prolongations[i] = transfer->Assemble(); }
         }
         const double transfer_end = MPI_Wtime();
-        unique_ptr<HypreParMatrix> matrix;
+        Array<int> ids;
+        DenseTensor blocks;
         if (operator_method == CoarseOperator::Galerkin)
         {
-            Array<int> ids;
-            DenseTensor blocks;
             if (fine_blocks)
             {
                 const auto &fine_ids = fine_blocks->ElementBlocks();
@@ -236,22 +239,6 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
             {
                 blocks = CoarsenUniformElementBlocks(*coarse_graph, *fine_graph, element_matrix,
                                                      local_prolongation, ids);
-            }
-            if (i == 0)
-            {
-                matrix = AssembleBlockMatrix(*coarse_graph, blocks, ids.Size() ? &ids : nullptr);
-            }
-            else
-            {
-                auto op = make_unique<ElementBlockOperator>(*coarse_graph, reference_fes.GetVDim(),
-                                                            std::move(blocks), std::move(ids));
-                fine_blocks = op.get();
-                coarse_operators[i] = std::move(op);
-                if (constrained)
-                {
-                    coarse_operators[i] = make_unique<ConstrainedOperator>(
-                        coarse_operators[i].release(), ess_true_dofs[i], true, Operator::DIAG_ONE);
-                }
             }
         }
         else
@@ -266,13 +253,27 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
             }
             full_voxel_matrix.Swap(next);
             const int n = full_voxel_matrix.Height();
-            DenseTensor block(full_voxel_matrix.Data(), n, n, 1);
-            matrix = AssembleBlockMatrix(*coarse_graph, block);
+            blocks.SetSize(n, n, 1);
+            blocks(0) = full_voxel_matrix;
         }
-        if (matrix)
+
+        if (i == 0)
         {
+            auto matrix = AssembleBlockMatrix(*coarse_graph, blocks, ids.Size() ? &ids : nullptr);
             if (constrained) { matrix->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE); }
             coarse_operators[i] = std::move(matrix);
+        }
+        else
+        {
+            auto op = make_unique<ElementBlockOperator>(*coarse_graph, reference_fes.GetVDim(),
+                                                        std::move(blocks), std::move(ids));
+            fine_blocks = op.get();
+            coarse_operators[i] = std::move(op);
+            if (constrained)
+            {
+                coarse_operators[i] = make_unique<ConstrainedOperator>(
+                    coarse_operators[i].release(), ess_true_dofs[i], true, Operator::DIAG_ONE);
+            }
         }
         fine_graph = std::move(coarse_graph);
         times[3*i] = graph_end - start;

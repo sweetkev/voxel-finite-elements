@@ -1,5 +1,5 @@
 #include "voxel_graph.hpp"
-#include "first_coarsening.hpp"
+#include "voxel_coarsening.hpp"
 #include "coarse_adjacency.hpp"
 #include "components.hpp"
 #include "mfem.hpp"
@@ -198,7 +198,8 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
       vector<int> offsets;
       vector<CellIndex> cells;
       Table local, remote;
-      if (BuildFirstVoxelGraph(*space, offsets, cells, fine_to_coarse_element_map, local, remote))
+      if (BuildVoxelCoarsening(comm, reference_fes.Dimension(), Cells(), Coarsening::Graph,
+                               offsets, cells, fine_to_coarse_element_map, local, remote))
       {
          return VoxelGraph(comm, std::move(offsets), std::move(local), std::move(remote),
                            std::move(cells), reference_fes);
@@ -371,60 +372,15 @@ VoxelGraph VoxelGraph::CoarsenGraph(const CellOwnership &ownership,
                      std::move(coarse_element_to_cell), reference_fes);
 }
 
-VoxelGraph VoxelGraph::CoarsenNaive(const CellOwnership &ownership, int level)
+VoxelGraph VoxelGraph::CoarsenNaive()
 {
-   vector<CellIndex> owned;
-   unordered_map<CellIndex, int> numbers;
-   for (const auto &child : Cells())
-   {
-      const auto cell = AncestorCell(child, level+1, level);
-      if (numbers.emplace(cell,-1).second && ownership.GetOwner(level,cell) == rank)
-      { owned.push_back(cell); }
-   }
-   const int ne = owned.size();
-   auto offsets = RankOffsets(comm, ne);
-   const int first = offsets[rank];
-   const int dz_max = reference_fes.Dimension() == 3 ? 1 : 0;
-   auto visit_neighbors = [&](const CellIndex &cell, auto visit)
-   {
-      for (int dz = -dz_max; dz <= dz_max; ++dz)
-         for (int dy = -1; dy <= 1; ++dy)
-            for (int dx = -1; dx <= 1; ++dx)
-            {
-               if (dx || dy || dz)
-               {
-                  visit(CellIndex(cell[0] + dx, cell[1] + dy, cell[2] + dz));
-               }
-            }
-   };
-
-   // Query each distinct parent or neighboring grid position once per rank.
-   for (const auto &cell : owned)
-   {
-      visit_neighbors(cell, [&](const CellIndex &other) { numbers.emplace(other, -1); });
-   }
-   ownership.LookupElementNumbers(level, owned, first, numbers);
-
-   fine_to_coarse_element_map.resize(Size());
-   for (int e = 0; e < Size(); ++e)
-   {
-      const int parent = numbers.at(AncestorCell(Cells()[e], level + 1, level));
-      MFEM_VERIFY(parent >= 0, "Missing occupied parent cell.");
-      fine_to_coarse_element_map[e] = parent;
-   }
-   Array<Connection> local_edges, off_rank_edges;
-   for (int e = 0; e < ne; ++e)
-   {
-      visit_neighbors(owned[e], [&](const CellIndex &other)
-      {
-         const int id = numbers.at(other);
-         if (id < 0) { return; }
-         if (id >= first && id < first + ne) { local_edges.Append(Connection(e, id - first)); }
-         else { off_rank_edges.Append(Connection(e, id)); }
-      });
-   }
-   return VoxelGraph(comm, std::move(offsets), Table(ne, local_edges),
-                     Table(ne, off_rank_edges), std::move(owned), reference_fes);
+   vector<int> offsets;
+   vector<CellIndex> cells;
+   Table local, remote;
+   BuildVoxelCoarsening(comm, reference_fes.Dimension(), Cells(), Coarsening::Naive,
+                        offsets, cells, fine_to_coarse_element_map, local, remote);
+   return VoxelGraph(comm, std::move(offsets), std::move(local), std::move(remote),
+                     std::move(cells), reference_fes);
 }
 
 VoxelGraph::VoxelGraph(MPI_Comm comm_, vector<int> element_offsets_,

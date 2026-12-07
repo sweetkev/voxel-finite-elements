@@ -2,8 +2,8 @@
 
 #include "voxel_graph.hpp"
 
-// Apply symmetric element blocks on the graph's true dofs. An empty index
-// array means that each element owns its block in element order.
+// Apply symmetric element blocks on the graph's true dofs. A single block applies to every
+// element. Otherwise use the block indices, or element order when omitted.
 class ElementBlockOperator : public Operator
 {
 public:

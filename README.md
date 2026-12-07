@@ -114,14 +114,17 @@ Sparse partitions can use tiled vertex indexing and general graph coarsening.
 The general coarsener finds connected components in each parent cell, builds
 their adjacency, and identifies shared local DOFs. MPI exchanges for partition
 interfaces and distributed numbering use host buffers. Single-rank runs skip
-the ownership directory.
+the ownership directory. Naive coarsening uses full-parent occupancy at every
+level, with sorted coordinates for sparse rank-local boxes. Each parent belongs
+to the lowest rank contributing a child.
 
 The first Galerkin level stores one element matrix per occupied-child pattern
 and one table index per graph component. Deeper Galerkin levels project one
 dense block per element. Each rank sums contributions to a remote parent
 before sending the block to its owner. Chebyshev applies the element blocks
-directly on every intermediate Galerkin level. The coarsest level assembles a
-HYPRE matrix for BoomerAMG. The finest transfer uses compact interpolation
+directly on every intermediate Galerkin level. Rediscretization uses the same
+operator with one full-voxel matrix shared by every element at that level. The
+coarsest level assembles a HYPRE matrix for BoomerAMG. The finest transfer uses compact interpolation
 stencils for both problems and shares them across displacement components in
 elasticity.
 
@@ -132,7 +135,7 @@ srun -N 1 -n 4 --gpus-per-task=1 ./graph_solver -m mesh -p e -n -d cuda
 ```
 
 The graph solver uses degree-2 diagonally scaled Chebyshev smoothing on every
-noncoarsest level and BoomerAMG on the assembled bottom grid. Select the
+noncoarsest level and BoomerAMG on the assembled coarsest grid. Select the
 polynomial with `--chebyshev-kind first` (default) or `--chebyshev-kind fourth`.
 For each level's power-method estimate ρ of the largest eigenvalue of the
 Jacobi-scaled operator, the first-kind interval is [0.3ρ, 1.2ρ] and the

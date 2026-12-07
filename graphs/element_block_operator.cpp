@@ -11,7 +11,8 @@ ElementBlockOperator::ElementBlockOperator(const VoxelGraph &graph, int vdim_,
     const int n = blocks.SizeI();
     MFEM_VERIFY(n > 0 && n == blocks.SizeJ() && n % vdim == 0, "Invalid element block dimensions.");
     MFEM_VERIFY(element_blocks.Size() ? element_blocks.Size() == graph.Size()
-                                      : blocks.SizeK() == graph.Size(), "Invalid element block count.");
+                                      : (blocks.SizeK() == 1 || blocks.SizeK() == graph.Size()),
+                "Invalid element block count.");
     nodes_per_element = n/vdim;
     element_nodes.SetSize(graph.Size()*nodes_per_element);
     element_x.SetSize(graph.Size()*n);
@@ -93,12 +94,13 @@ void ApplyBlocks(int size, const Array<int> &element_blocks, const DenseTensor &
     const int n = FixedSize ? FixedSize : size;
     const auto *local_x = element_x.Read();
     const auto *ids = element_blocks.Size() ? element_blocks.Read() : nullptr;
+    const bool uniform = blocks.SizeK() == 1;
     const auto *matrices = blocks.Read();
     auto *local_y = element_y.Write();
     mfem::forall(element_y.Size(), [=] MFEM_HOST_DEVICE (int i)
     {
         const int e = i/n;
-        const auto *row = matrices + (ids ? ids[e] : e)*n*n + i%n;
+        const auto *row = matrices + (uniform ? 0 : (ids ? ids[e] : e))*n*n + i%n;
         real_t sum = 0.0;
         for (int j = 0; j < n; ++j) { sum += row[j*n]*local_x[e*n+j]; }
         local_y[i] = sum;
@@ -164,6 +166,7 @@ void ElementBlockOperator::AssembleDiagonal(Vector &diagonal) const
     const int *offsets = node_to_element_dofs.ReadI();
     const int *incident = node_to_element_dofs.ReadJ();
     const int *ids = element_blocks.Size() ? element_blocks.Read() : nullptr;
+    const bool uniform = blocks.SizeK() == 1;
     const auto *matrices = blocks.Read();
     const int owned_dofs = height;
     diagonal.SetSize(height);
@@ -178,7 +181,7 @@ void ElementBlockOperator::AssembleDiagonal(Vector &diagonal) const
             const int i = incident[k];
             const int j = i%nd + component*nd;
             const int e = i/nd;
-            sum += matrices[(ids ? ids[e] : e)*n*n + (n+1)*j];
+            sum += matrices[(uniform ? 0 : (ids ? ids[e] : e))*n*n + (n+1)*j];
         }
         if (dof < owned_dofs) { output[dof] = sum; }
         else { outgoing[dof-owned_dofs] = sum; }
