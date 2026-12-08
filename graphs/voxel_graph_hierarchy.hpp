@@ -72,8 +72,7 @@ private:
     // Lambda_f are the graphs' broken-to-true-dof matrices, P-hat is the
     // broken prolongation (one local prolongation block per fine element), and
     // D counts the broken copies of each fine true dof. Sets
-    // coarse_ess_true_dofs from fine_ess_true_dofs; the essential rows and
-    // columns are not eliminated from P. Collective.
+    // coarse_ess_true_dofs from fine_ess_true_dofs.
     unique_ptr<HypreParMatrix> CreateProlongation(
         const VoxelGraph &coarse_graph, const VoxelGraph &fine_graph,
         Array<int> &coarse_ess_true_dofs, const Array<int> &fine_ess_true_dofs);

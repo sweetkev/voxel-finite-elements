@@ -4,7 +4,7 @@
 #include "voxel_graph_operator.hpp"
 
 // Zeros the rows of P for the fine essential true dofs and the columns for the
-// coarse essential true dofs. Collective, because EliminateCols is.
+// coarse essential true dofs.
 void EliminateProlongationEssentialDofs(HypreParMatrix &P,
                                         const Array<int> &coarse_ess_true_dofs,
                                         const Array<int> &fine_ess_true_dofs)

@@ -150,8 +150,8 @@ private:
                vector<CellIndex> element_to_cell, 
                const FiniteElementSpace &reference_fes);
 
-    // Finds off_rank_neighbors: elements on other ranks sharing a mesh vertex
-    // with a local element. Collective.
+    // Finds off_rank_neighbors: the elements on other ranks sharing a mesh vertex
+    // with a local element.
     void FindOffRankNeighbors(const ParFiniteElementSpace &pfes);
 
     // Creates the matrix whose ith row represents a local dof number
@@ -177,7 +177,6 @@ private:
     void CreateDofTrueDofMatrix();
 
     // Builds broken_to_truedof from broken_to_local_dof and dof_truedof.
-    // Collective.
     void CreateBrokenToTrueDofMatrix();
 
     // Returns the local dof number on neighbor element that corresponds
