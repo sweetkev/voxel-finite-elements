@@ -1,7 +1,7 @@
 #pragma once
 
 #include "mfem.hpp"
-#include "cell_index.hpp"
+#include "lattice.hpp"
 #include "exchange.hpp"
 #include <unordered_map>
 #include <vector>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ppm.hpp"
+#include "lattice.hpp"
 #include "mfem.hpp"
 #include <iostream>
 #include <array>
@@ -10,8 +10,6 @@
 
 using namespace mfem;
 using namespace std;
-
-#include "cell_index.hpp"
 
 // Returns the grid cell containing each element of the mesh, computed from the
 // element's vertex coordinates. The grid cell (i,j,k) is the element whose 

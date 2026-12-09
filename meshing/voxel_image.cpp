@@ -1,5 +1,4 @@
 #include "voxel_image.hpp"
-#include "ppm.hpp"
 #include "mfem.hpp"
 #include <iostream>
 #include <unordered_map>

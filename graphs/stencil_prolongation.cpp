@@ -1,4 +1,4 @@
-#include "halo.hpp"
+#include "exchange.hpp"
 #include "stencil_prolongation.hpp"
 #include "general/forall.hpp"
 #include "general/scan.hpp"

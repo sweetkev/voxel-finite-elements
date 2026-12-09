@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cell_index.hpp"
+#include "lattice.hpp"
 #include "mfem.hpp"
 #include <vector>
 #include <cstdint>

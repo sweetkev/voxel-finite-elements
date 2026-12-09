@@ -1,7 +1,25 @@
-#include "halo.hpp"
+#include "exchange.hpp"
+#include <limits>
 
 using namespace mfem;
 using namespace std;
+
+std::vector<int> RankOffsets(MPI_Comm comm, int n)
+{
+   int nranks;
+   MPI_Comm_size(comm, &nranks);
+   std::vector<int> counts(nranks);
+   MPI_Allgather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
+   std::vector<int> offsets(nranks + 1, 0);
+   long long total = 0;
+   for (int r = 0; r < nranks; ++r)
+   {
+      total += counts[r];
+      MFEM_VERIFY(total <= std::numeric_limits<int>::max(), "Graph index exceeds int range");
+      offsets[r + 1] = total;
+   }
+   return offsets;
+}
 
 unique_ptr<HypreParMatrix> BuildGhostGather(MPI_Comm comm, HYPRE_BigInt global_size,
                                             const HYPRE_BigInt *true_partition,

@@ -2,7 +2,6 @@
 #include "lattice.hpp"
 #include "atomic.hpp"
 #include "exchange.hpp"
-#include "halo.hpp"
 #include "general/forall.hpp"
 #include <climits>
 #include <unordered_map>
@@ -500,18 +499,4 @@ int VoxelSpace::Levels() const
     int levels = 1;
     while ((int64_t(1) << (levels-1)) < extent) { ++levels; }
     return levels;
-}
-
-void AssembleVoxelLoad(const VoxelSpace &space, const Vector &force, Vector &load)
-{
-    const int vd = space.Components(), dim = space.Partition().dim;
-    MFEM_VERIFY(force.Size() == vd, "Expected one constant load per component");
-    const real_t weight = pow(space.Partition().h, dim)/(1 << dim);
-    load.SetSize(space.LocalSize());
-    load.UseDevice(true);
-    auto count = space.Multiplicity().Read();
-    auto f = force.Read();
-    auto out = load.Write();
-    mfem::forall(load.Size(), [=] MFEM_HOST_DEVICE(int i)
-    { out[i] = weight * count[i/vd] * f[i%vd]; });
 }

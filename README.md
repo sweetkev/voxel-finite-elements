@@ -27,15 +27,15 @@ mpirun -np 4 ./graph_solver -m mesh --coarsening naive --coarse-operator rediscr
 
 ## Partitioned Q1 voxel input
 
-Build the driver and both converters with `make -C solvers`. The commands below run
-from `solvers/`. Each binary partition contains the cells owned by one MPI rank.
+Run `make` from the repository root to build `graph_solver` and the utilities.
+The commands below run from that directory. Each binary partition contains the cells owned by one MPI rank.
 The MPI size at solve time must match the number of partitions.
 
 Convert an existing set of MFEM partitions once, preserving the element order
 and partition assignment. Supply distinct input and output prefixes.
 
 ```sh
-srun -n 64 ./convert_voxel_parts -m /data/Bone72kVoxel64/level_0.mesh -o /data/bone.q1
+srun -n 64 ./utilities/convert_voxel_parts -m /data/Bone72kVoxel64/level_0.mesh -o /data/bone.q1
 srun -n 64 ./graph_solver -m /data/bone.q1 -n -p e
 ```
 
@@ -45,8 +45,8 @@ cells and keeps nearby cells together. The input and partitioning workspace must
 fit in host memory on the preprocessing node.
 
 ```sh
-./partition_voxels -m ../voxel_data/bone_72k.mesh -np 4 -o /data/bone4.q1
-./partition_voxels -m ../voxel_data/cube.nhdr -np 4 -o /data/cube4.q1
+./utilities/partition_voxels -m voxel_data/bone_72k.mesh -np 4 -o /data/bone4.q1
+./utilities/partition_voxels -m voxel_data/cube.nhdr -np 4 -o /data/cube4.q1
 srun -N 1 -n 4 --gpus-per-task=1 ./graph_solver -m /data/cube4.q1 -d cuda
 ```
 
@@ -167,8 +167,8 @@ one-rank solves use UMFPACK (`MFEM_USE_SUITESPARSE=YES`) if enabled, or
 MUMPS on a single rank. The voxel build inherits these settings from MFEM.
 
 ```sh
-make -C solvers graph_solver
-srun -N1 -n4 --gpus=4 --gpu-bind=single:1 solvers/graph_solver \
+make graph_solver
+srun -N1 -n4 --gpus=4 --gpu-bind=single:1 ./graph_solver \
   -m /path/to/bone.q1 -d cuda -p e -ba 1 -gc amli3 -cs direct -tr 1e-8
 ```
 

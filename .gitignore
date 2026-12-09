@@ -34,10 +34,9 @@ build/
 *.exe
 *.out
 *.app
-naive_solver
 graph_solver
-/solvers/convert_voxel_parts
-/solvers/partition_voxels
+/utilities/convert_voxel_parts
+/utilities/partition_voxels
 
 *.dSYM
 

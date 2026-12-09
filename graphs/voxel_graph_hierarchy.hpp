@@ -1,17 +1,13 @@
 # pragma once
 
 #include "mfem.hpp"
+#include "coarse_solver.hpp"
 #include "voxel_graph.hpp"
 #include "cell_ownership.hpp"
 #include "stencil_prolongation.hpp"
 
 using namespace mfem;
 using namespace std;
-
-enum class GraphCoarseSolver { AMG, Direct, DirectRoot };
-
-// Returns nullptr if the requested solver is available on the current device.
-const char *CoarseSolverUnavailable(GraphCoarseSolver method, MPI_Comm comm);
 
 enum class CoarseOperator { Galerkin, Rediscretized };
 
@@ -47,7 +43,7 @@ public:
     }
 
     // Solver on the assembled coarsest grid.
-    unique_ptr<Solver> CreateCoarseSolver(GraphCoarseSolver method = GraphCoarseSolver::AMG);
+    unique_ptr<Solver> CreateCoarseSolver(CoarseSolverType method = CoarseSolverType::AMG);
 
     // Parallel prolongation from level to level + 1 (true dofs to true dofs),
     // with the essential true dofs of both levels eliminated.

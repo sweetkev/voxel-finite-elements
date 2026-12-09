@@ -1,5 +1,5 @@
 #include "voxel_graph_hierarchy.hpp"
-#include "graph_polynomial_cycle.hpp"
+#include "polynomial_multigrid.hpp"
 #include "root_rank_solver.hpp"
 #include "voxel_operator.hpp"
 #include "galerkin_setup.hpp"
@@ -258,11 +258,11 @@ void CheckPolynomialCycle(VoxelGraphHierarchy &hierarchy, MPI_Comm comm)
     Vector x(n), y(n), bx(n), by(n), rhs(n), result(n);
     x.Randomize(11 + Mpi::WorldRank());
     y.Randomize(29 + Mpi::WorldRank());
-    for (auto mode : {GraphCycle::V, GraphCycle::AMLI2, GraphCycle::AMLI3})
+    for (auto mode : {PolynomialCycle::V, PolynomialCycle::AMLI2, PolynomialCycle::AMLI3})
     {
-        GraphPolynomialCycle cycle(operators, transfers, smoothers, mode);
+        PolynomialMultigrid cycle(operators, transfers, smoothers, mode);
         cycle.Mult(x, bx);
-        if (mode == GraphCycle::V)
+        if (mode == PolynomialCycle::V)
         {
             Array<bool> own_levels(levels), own_transfers(levels-1);
             own_levels = false;
@@ -271,20 +271,20 @@ void CheckPolynomialCycle(VoxelGraphHierarchy &hierarchy, MPI_Comm comm)
             reference.Mult(x, result);
             result -= bx;
             MFEM_VERIFY(InnerProduct(comm,result,result) <= 1e-24*InnerProduct(comm,bx,bx),
-                        "Graph V-cycle differs from MFEM's V-cycle");
+                        "V-cycle differs from MFEM's V-cycle");
         }
         cycle.Mult(y, by);
         const real_t scale = sqrt(InnerProduct(comm,x,bx) * InnerProduct(comm,y,by));
         MFEM_VERIFY(InnerProduct(comm,x,bx) > 0 && InnerProduct(comm,y,by) > 0,
-                    "Nonpositive graph cycle");
+                    "Nonpositive multigrid cycle");
         MFEM_VERIFY(abs(InnerProduct(comm,x,by)-InnerProduct(comm,bx,y)) < 1e-10*scale,
-                    "Asymmetric graph cycle");
+                    "Asymmetric multigrid cycle");
         add(x, -1.5, y, rhs);
         cycle.Mult(rhs, result);
         result -= bx;
         result.Add(1.5, by);
         MFEM_VERIFY(InnerProduct(comm,result,result) < 1e-20*InnerProduct(comm,bx,bx),
-                    "Nonlinear graph cycle");
+                    "Nonlinear multigrid cycle");
     }
 }
 
@@ -353,7 +353,7 @@ void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
     if (test_direct)
     {
         auto &coarse_matrix = hierarchy.GetCoarseMatrix(0);
-        for (auto method : {GraphCoarseSolver::Direct, GraphCoarseSolver::DirectRoot})
+        for (auto method : {CoarseSolverType::Direct, CoarseSolverType::DirectRoot})
         {
             auto factor = hierarchy.CreateCoarseSolver(method);
             Vector x(coarse_matrix.Height()), rhs(x.Size()), solution(x.Size()), residual(x.Size());

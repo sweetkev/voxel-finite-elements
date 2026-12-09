@@ -39,6 +39,3 @@ private:
     std::vector<std::pair<int,int>> remote_incident; // local node, global element
     std::unique_ptr<mfem::Operator> prolongation, restriction;
 };
-
-// Constant domain load in local numbering. FormLinearSystem applies P transpose.
-void AssembleVoxelLoad(const VoxelSpace &space, const mfem::Vector &force, mfem::Vector &load);

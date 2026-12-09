@@ -3,17 +3,17 @@
 #include "mfem.hpp"
 #include <vector>
 
-enum class GraphCycle { V, AMLI2, AMLI3 };
+enum class PolynomialCycle { V, AMLI2, AMLI3 };
 
 // Symmetric V-cycle or polynomial coarse corrections for a Galerkin hierarchy.
 // The caller owns the level operators, symmetric coarse solver and smoothers.
 // Level zero is coarsest. Each smoother starts from zero.
-class GraphPolynomialCycle : public mfem::Solver
+class PolynomialMultigrid : public mfem::Solver
 {
 public:
-    GraphPolynomialCycle(const mfem::Array<mfem::Operator*> &operators,
-                         const mfem::Array<mfem::Operator*> &transfers,
-                         const mfem::Array<mfem::Solver*> &smoothers, GraphCycle cycle);
+    PolynomialMultigrid(const mfem::Array<mfem::Operator*> &operators,
+                        const mfem::Array<mfem::Operator*> &transfers,
+                        const mfem::Array<mfem::Solver*> &smoothers, PolynomialCycle cycle);
 
     void Mult(const mfem::Vector &b, mfem::Vector &x) const override;
     void MultTranspose(const mfem::Vector &b, mfem::Vector &x) const override
@@ -30,7 +30,7 @@ private:
     const mfem::Array<mfem::Operator*> &operators, &transfers;
     const mfem::Array<mfem::Solver*> &smoothers;
     mutable std::vector<Work> work;
-    const GraphCycle cycle;
+    const PolynomialCycle cycle;
 
     void Apply(int level, const mfem::Vector &b, mfem::Vector &x) const;
 };

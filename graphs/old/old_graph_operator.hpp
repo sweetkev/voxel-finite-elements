@@ -2,7 +2,6 @@
 
 #include "mfem.hpp"
 #include "ppm.hpp"
-#include "pixel_mesh.hpp"
 #include "graph.hpp"
 #include <unordered_map>
 

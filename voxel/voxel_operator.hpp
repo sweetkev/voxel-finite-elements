@@ -2,7 +2,25 @@
 
 #include "mfem.hpp"
 #include "space.hpp"
-#include "reference.hpp"
+
+// Tensor-product H1 element data shared by all cells. No mesh is needed.
+class VoxelReference
+{
+public:
+    VoxelReference(int dimension, int order, int components);
+    int Dimension() const { return dim; }
+    int GetVDim() const { return vdim; }
+    int Dofs() const { return fe.GetDof(); }
+    void ChildInterpolation(mfem::DenseTensor &blocks) const;
+    void NeighborDofs(mfem::DenseMatrix &map) const;
+    void ElementMatrix(double h, bool elasticity, mfem::DenseMatrix &matrix) const;
+
+private:
+    int dim, vdim;
+    mfem::Geometry::Type geometry;
+    mfem::H1_FECollection collection;
+    const mfem::FiniteElement &fe;
+};
 
 // Symmetric H1 operator on congruent voxels with constant coefficients.
 // MFEM uses the space's prolongation and restriction to form the true-DOF system.
@@ -34,3 +52,6 @@ private:
     mfem::DenseMatrix element_matrix;
     mutable mfem::Vector broken_x, broken_y;
 };
+
+// Constant domain load in local numbering. FormLinearSystem applies P transpose.
+void AssembleVoxelLoad(const VoxelSpace &space, const mfem::Vector &force, mfem::Vector &load);

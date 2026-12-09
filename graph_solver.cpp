@@ -3,7 +3,8 @@
 #include "voxel_graph.hpp"
 #include "voxel_operator.hpp"
 #include "voxel_graph_hierarchy.hpp"
-#include "graph_polynomial_cycle.hpp"
+#include "polynomial_multigrid.hpp"
+#include "true_residual.hpp"
 #include <cstdlib>
 #include <initializer_list>
 #include <utility>
@@ -27,38 +28,6 @@ static Enum StringToEnum(const char *option, const string &value,
     }
     std::exit(EXIT_FAILURE);
 }
-
-static real_t RelativeResidual(const Operator &A, const Vector &b, const Vector &x,
-                               MPI_Comm comm)
-{
-    Vector r(b.Size());
-    A.Mult(x, r);
-    r -= b;
-    const real_t b2 = InnerProduct(comm, b, b);
-    return sqrt(InnerProduct(comm, r, r) / (b2 > 0 ? b2 : 1));
-}
-
-class TrueResidualController : public IterativeSolverController
-{
-    const Operator &A;
-    const Vector &b;
-    MPI_Comm comm;
-    real_t tolerance, threshold;
-    bool check = false;
-public:
-    TrueResidualController(const Operator &A_, const Vector &b_, MPI_Comm comm_, real_t tol)
-        : A(A_), b(b_), comm(comm_), tolerance(tol),
-          threshold(tol * tol * InnerProduct(comm, b, b)) { }
-    void MonitorResidual(int, real_t, const Vector &r, bool final) override
-    {
-        check = !final && InnerProduct(comm, r, r) <= threshold;
-    }
-    void MonitorSolution(int, real_t, const Vector &x, bool) override
-    {
-        if (check) { converged = RelativeResidual(A, b, x, comm) <= tolerance; }
-    }
-    bool RequiresUpdatedSolution() const override { return true; }
-};
 
 int main(int argc, char *argv[])
 {
@@ -103,20 +72,21 @@ int main(int argc, char *argv[])
                    "Dirichlet or Neumann BCs");
     args.ParseCheck();
     enum class Problem { Poisson, Elasticity };
-    const bool elasticity = StringToEnum<Problem>("--problem", problem, {
+    const auto problem_type = StringToEnum<Problem>("--problem", problem, {
         {"poisson", Problem::Poisson}, {"p", Problem::Poisson},
-        {"elasticity", Problem::Elasticity}, {"e", Problem::Elasticity}}) == Problem::Elasticity;
+        {"elasticity", Problem::Elasticity}, {"e", Problem::Elasticity}});
     const auto method = StringToEnum<Coarsening>("--coarsening", coarsening, {
         {"graph", Coarsening::Graph}, {"naive", Coarsening::Naive}});
     const auto operator_method = StringToEnum<CoarseOperator>("--coarse-operator", coarse_operator, {
         {"galerkin", CoarseOperator::Galerkin}, {"rediscretized", CoarseOperator::Rediscretized}});
-    const auto coarse_method = StringToEnum<GraphCoarseSolver>("--coarse-solver", coarse_solver, {
-        {"amg", GraphCoarseSolver::AMG}, {"direct", GraphCoarseSolver::Direct},
-        {"direct-root", GraphCoarseSolver::DirectRoot}});
-    const auto cycle = StringToEnum<GraphCycle>("--graph-cycle", graph_cycle, {
-        {"v", GraphCycle::V}, {"amli2", GraphCycle::AMLI2}, {"amli3", GraphCycle::AMLI3}});
+    const auto coarse_method = StringToEnum<CoarseSolverType>("--coarse-solver", coarse_solver, {
+        {"amg", CoarseSolverType::AMG}, {"direct", CoarseSolverType::Direct},
+        {"direct-root", CoarseSolverType::DirectRoot}});
+    const auto cycle = StringToEnum<PolynomialCycle>("--graph-cycle", graph_cycle, {
+        {"v", PolynomialCycle::V}, {"amli2", PolynomialCycle::AMLI2}, {"amli3", PolynomialCycle::AMLI3}});
     const auto kind = StringToEnum<ChebyshevKind>("--chebyshev-kind", chebyshev_kind, {
         {"first", ChebyshevKind::First}, {"fourth", ChebyshevKind::Fourth}});
+    const bool elasticity = problem_type == Problem::Elasticity;
 
     Device device(device_config);
 #if defined(HYPRE_USING_GPU_AWARE_MPI) && MFEM_HYPRE_VERSION >= 23100
@@ -124,7 +94,7 @@ int main(int argc, char *argv[])
 #endif
     if (Mpi::Root()) { device.Print(); }
     const bool graph_galerkin = method == Coarsening::Graph && operator_method == CoarseOperator::Galerkin;
-    if (coarse_method != GraphCoarseSolver::AMG && !graph_galerkin)
+    if (coarse_method != CoarseSolverType::AMG && !graph_galerkin)
     {
         if (Mpi::Root()) { cerr << "Direct solves require graph coarsening and Galerkin operators.\n"; }
         return 1;
@@ -134,11 +104,11 @@ int main(int argc, char *argv[])
         if (Mpi::Root()) { cerr << "--coarse-solver " << coarse_solver << ": " << error << '\n'; }
         return 1;
     }
-    MFEM_VERIFY(cycle == GraphCycle::V || graph_galerkin,
+    MFEM_VERIFY(cycle == PolynomialCycle::V || graph_galerkin,
                 "AMLI cycles require graph coarsening and Galerkin coarse operators.");
     // Repeated AMLI visits become latency dominated on very small grids.
     // An explicit level count overrides the automatic coarse solver cutoff.
-    const int coarse_target = cycle != GraphCycle::V && nlevels < 0 ? 25000 : 0;
+    const int coarse_target = cycle != PolynomialCycle::V && nlevels < 0 ? 25000 : 0;
     MFEM_VERIFY(true_rtol >= 0, "--true-rtol must be nonnegative.");
 
     const auto report = [](const char *stage)
@@ -221,7 +191,7 @@ int main(int argc, char *argv[])
     }
     MFEM_VERIFY(nlevels <= 33, "Voxel lattice indices support at most 32 coarsenings");
     if (!coarse_target && Mpi::Root()) { cout << "Using " << nlevels << " levels" << endl; }
-    if (coarse_method != GraphCoarseSolver::AMG && nlevels == 1)
+    if (coarse_method != CoarseSolverType::AMG && nlevels == 1)
     {
         if (Mpi::Root()) { cerr << "Direct solves require an assembled coarse level.\n"; }
         return 1;
@@ -321,7 +291,7 @@ int main(int argc, char *argv[])
         smoothers[level] = level_smoothers[level].get();
     }
 
-    GraphPolynomialCycle mg(operators, prolongations, smoothers, cycle);
+    PolynomialMultigrid mg(operators, prolongations, smoothers, cycle);
 
     CGSolver cg(MPI_COMM_WORLD);
     cg.SetRelTol(1e-12);
@@ -342,14 +312,14 @@ int main(int argc, char *argv[])
     const double solve_end = MPI_Wtime();
     const double elapsed[] = {solve_start - frontend_start, solve_start - setup_start,
                               solve_end - solve_start};
-    double maxima[3];
-    MPI_Reduce(elapsed, maxima, 3, MPI_DOUBLE, MPI_MAX, 0, comm);
+    double elapsed_max[3];
+    MPI_Reduce(elapsed, elapsed_max, 3, MPI_DOUBLE, MPI_MAX, 0, comm);
     const real_t residual = RelativeResidual(*A, B, X, comm);
     if (Mpi::Root())
     {
-        cout << "Input to CG (s) " << maxima[0] << '\n';
-        cout << "Multigrid setup (s) " << maxima[1] << '\n';
-        cout << "CG solve (s) " << maxima[2] << '\n';
+        cout << "Input to CG (s) " << elapsed_max[0] << '\n';
+        cout << "Multigrid setup (s) " << elapsed_max[1] << '\n';
+        cout << "CG solve (s) " << elapsed_max[2] << '\n';
         cout << "Final relative residual " << residual << '\n';
     }
 }

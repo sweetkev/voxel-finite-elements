@@ -2,7 +2,7 @@
 
 #include "cell_ownership.hpp"
 #include "space.hpp"
-#include "reference.hpp"
+#include "voxel_operator.hpp"
 #include "mfem.hpp"
 #include <unordered_map>
 
