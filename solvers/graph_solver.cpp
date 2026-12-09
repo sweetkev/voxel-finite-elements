@@ -3,9 +3,30 @@
 #include "voxel_graph.hpp"
 #include "voxel_operator.hpp"
 #include "voxel_graph_hierarchy.hpp"
+#include "graph_polynomial_cycle.hpp"
+#include <cstdlib>
+#include <initializer_list>
+#include <utility>
 
 using namespace mfem;
 using namespace std;
+
+template <typename Enum>
+static Enum StringToEnum(const char *option, const string &value,
+                         initializer_list<pair<const char *, Enum>> choices)
+{
+    for (const auto &[name, setting] : choices)
+    {
+        if (value == name) { return setting; }
+    }
+    if (Mpi::Root())
+    {
+        cerr << "Invalid value '" << value << "' for " << option << ". Expected one of";
+        for (const auto &choice : choices) { cerr << ' ' << choice.first; }
+        cerr << ".\n";
+    }
+    std::exit(EXIT_FAILURE);
+}
 
 static real_t RelativeResidual(const Operator &A, const Vector &b, const Vector &x,
                                MPI_Comm comm)
@@ -48,6 +69,8 @@ int main(int argc, char *argv[])
     // Parse options
     int nlevels = -1;
     int order = 1;
+    string graph_cycle = "v";
+    string coarse_solver = "amg";
     string problem = "poisson";
     string coarsening = "graph";
     string coarse_operator = "galerkin";
@@ -65,6 +88,10 @@ int main(int argc, char *argv[])
     args.AddOption(&coarsening, "-c", "--coarsening", "Coarsening method: graph or naive.");
     args.AddOption(&coarse_operator, "-co", "--coarse-operator",
                    "Coarse operator: galerkin or rediscretized.");
+    args.AddOption(&coarse_solver, "-cs", "--coarse-solver",
+                   "Solver on the coarsest graph grid: amg, direct (distributed), or direct-root.");
+    args.AddOption(&graph_cycle, "-gc", "--graph-cycle",
+                   "Multigrid cycle: v, amli2, or amli3 (alternating cubic and quadratic).");
     args.AddOption(&chebyshev_kind, "-ck", "--chebyshev-kind",
                    "Degree-2 Chebyshev smoother on each Chebyshev level: first or fourth kind.");
     args.AddOption(&true_rtol, "-tr", "--true-rtol",
@@ -75,25 +102,44 @@ int main(int argc, char *argv[])
     args.AddOption(&dirichlet, "-dbc", "--dirichlet", "-n", "--neumann",
                    "Dirichlet or Neumann BCs");
     args.ParseCheck();
+    enum class Problem { Poisson, Elasticity };
+    const bool elasticity = StringToEnum<Problem>("--problem", problem, {
+        {"poisson", Problem::Poisson}, {"p", Problem::Poisson},
+        {"elasticity", Problem::Elasticity}, {"e", Problem::Elasticity}}) == Problem::Elasticity;
+    const auto method = StringToEnum<Coarsening>("--coarsening", coarsening, {
+        {"graph", Coarsening::Graph}, {"naive", Coarsening::Naive}});
+    const auto operator_method = StringToEnum<CoarseOperator>("--coarse-operator", coarse_operator, {
+        {"galerkin", CoarseOperator::Galerkin}, {"rediscretized", CoarseOperator::Rediscretized}});
+    const auto coarse_method = StringToEnum<GraphCoarseSolver>("--coarse-solver", coarse_solver, {
+        {"amg", GraphCoarseSolver::AMG}, {"direct", GraphCoarseSolver::Direct},
+        {"direct-root", GraphCoarseSolver::DirectRoot}});
+    const auto cycle = StringToEnum<GraphCycle>("--graph-cycle", graph_cycle, {
+        {"v", GraphCycle::V}, {"amli2", GraphCycle::AMLI2}, {"amli3", GraphCycle::AMLI3}});
+    const auto kind = StringToEnum<ChebyshevKind>("--chebyshev-kind", chebyshev_kind, {
+        {"first", ChebyshevKind::First}, {"fourth", ChebyshevKind::Fourth}});
+
     Device device(device_config);
 #if defined(HYPRE_USING_GPU_AWARE_MPI) && MFEM_HYPRE_VERSION >= 23100
     HYPRE_SetGpuAwareMPI(Device::GetGPUAwareMPI());
 #endif
     if (Mpi::Root()) { device.Print(); }
-    const bool elasticity = problem == "elasticity" || problem == "e";
-    MFEM_VERIFY(elasticity || problem == "poisson" || problem == "p",
-                "--problem expects poisson or elasticity.");
-    MFEM_VERIFY(coarsening == "graph" || coarsening == "naive",
-                "--coarsening expects graph or naive.");
-    MFEM_VERIFY(coarse_operator == "galerkin" || coarse_operator == "rediscretized",
-                "--coarse-operator expects galerkin or rediscretized.");
-    MFEM_VERIFY(chebyshev_kind == "first" || chebyshev_kind == "fourth",
-                "--chebyshev-kind expects first or fourth.");
-    const auto kind = chebyshev_kind == "fourth" ? ChebyshevKind::Fourth : ChebyshevKind::First;
+    const bool graph_galerkin = method == Coarsening::Graph && operator_method == CoarseOperator::Galerkin;
+    if (coarse_method != GraphCoarseSolver::AMG && !graph_galerkin)
+    {
+        if (Mpi::Root()) { cerr << "Direct solves require graph coarsening and Galerkin operators.\n"; }
+        return 1;
+    }
+    if (const char *error = CoarseSolverUnavailable(coarse_method, MPI_COMM_WORLD))
+    {
+        if (Mpi::Root()) { cerr << "--coarse-solver " << coarse_solver << ": " << error << '\n'; }
+        return 1;
+    }
+    MFEM_VERIFY(cycle == GraphCycle::V || graph_galerkin,
+                "AMLI cycles require graph coarsening and Galerkin coarse operators.");
+    // Repeated AMLI visits become latency dominated on very small grids.
+    // An explicit level count overrides the automatic coarse solver cutoff.
+    const int coarse_target = cycle != GraphCycle::V && nlevels < 0 ? 25000 : 0;
     MFEM_VERIFY(true_rtol >= 0, "--true-rtol must be nonnegative.");
-    const auto operator_method = coarse_operator == "rediscretized"
-        ? CoarseOperator::Rediscretized : CoarseOperator::Galerkin;
-    const auto method = coarsening == "naive" ? Coarsening::Naive : Coarsening::Graph;
 
     const auto report = [](const char *stage)
     {
@@ -174,7 +220,12 @@ int main(int argc, char *argv[])
         }
     }
     MFEM_VERIFY(nlevels <= 33, "Voxel lattice indices support at most 32 coarsenings");
-    if (Mpi::Root()) { cout << "Using " << nlevels << " levels" << endl; }
+    if (!coarse_target && Mpi::Root()) { cout << "Using " << nlevels << " levels" << endl; }
+    if (coarse_method != GraphCoarseSolver::AMG && nlevels == 1)
+    {
+        if (Mpi::Root()) { cerr << "Direct solves require an assembled coarse level.\n"; }
+        return 1;
+    }
     Array<int> ess_dofs;
     if (dirichlet)
     {
@@ -220,20 +271,15 @@ int main(int argc, char *argv[])
             : make_unique<VoxelGraph>(*pfes, std::move(higher_order_cells), reference);
         report("Building multigrid graph hierarchy");
         return VoxelGraphHierarchy(std::move(fine_graph), ess_dofs, nlevels,
-                reference, voxel_op->GetElementMatrix(), *A, method, operator_method);
+                reference, voxel_op->GetElementMatrix(), *A, method, operator_method, coarse_target);
     }();
 
+    nlevels = graph_hierarchy.Levels();
+    if (coarse_target && Mpi::Root()) { cout << "Using " << nlevels << " levels" << endl; }
     report("Setting up multigrid operators and smoothers");
     Array<Operator*> operators(nlevels);
     Array<Solver*> smoothers(nlevels);
     Array<Operator*> prolongations(nlevels - 1);
-    Array<bool> own_operators(nlevels);
-    Array<bool> own_smoothers(nlevels);
-    Array<bool> own_prolongations(nlevels - 1);
-
-    own_operators = false;
-    own_smoothers = true;
-    own_prolongations = false;
 
     for (int level = 0; level < nlevels - 1; ++level)
     {
@@ -242,6 +288,8 @@ int main(int argc, char *argv[])
 
     // GeneralChebyshevSmoother borrows its Jacobi preconditioner.
     vector<unique_ptr<OperatorJacobiSmoother>> jacobi(nlevels);
+
+    vector<unique_ptr<Solver>> level_smoothers(nlevels);
 
     // Set operators and smoothers for each level
     for (int level = 0; level < nlevels; level++)
@@ -253,7 +301,8 @@ int main(int argc, char *argv[])
 
         if (level == 0 && nlevels > 1)
         {
-            smoothers[level] = graph_hierarchy.CreateCoarseSolver().release();
+            level_smoothers[level] = graph_hierarchy.CreateCoarseSolver(coarse_method);
+            smoothers[level] = level_smoothers[level].get();
             continue;
         }
         auto &op = *operators[level];
@@ -268,13 +317,12 @@ int main(int argc, char *argv[])
         // use the same padded upper estimate of rho(D^{-1} A).
         const real_t lower = kind == ChebyshevKind::Fourth ? 0.0 : 0.3 * lambda;
         auto coeffs = ComputeChebyshevCoefficients(2, lower, 1.2 * lambda, kind);
-        smoothers[level] = new GeneralChebyshevSmoother(op, *jacobi[level], coeffs);
+        level_smoothers[level] = make_unique<GeneralChebyshevSmoother>(op, *jacobi[level], coeffs);
+        smoothers[level] = level_smoothers[level].get();
     }
 
-    Multigrid mg(operators, smoothers, prolongations, own_operators,
-                 own_smoothers, own_prolongations);
+    GraphPolynomialCycle mg(operators, prolongations, smoothers, cycle);
 
-    //solve problem
     CGSolver cg(MPI_COMM_WORLD);
     cg.SetRelTol(1e-12);
     unique_ptr<TrueResidualController> controller;

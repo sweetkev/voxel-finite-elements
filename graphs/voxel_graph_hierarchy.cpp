@@ -1,29 +1,89 @@
 #include "voxel_graph_hierarchy.hpp"
 #include "element_block_operator.hpp"
+#include "root_rank_solver.hpp"
 #include "galerkin_setup.hpp"
 #include "mfem.hpp"
 #include "voxel_graph.hpp"
+#ifdef MFEM_USE_CUDSS
+#include <dlfcn.h>
+#endif
 
 namespace
 {
+bool SolveOnRoot(GraphCoarseSolver method, MPI_Comm comm)
+{
+    int nranks;
+    MPI_Comm_size(comm, &nranks);
+    return method == GraphCoarseSolver::DirectRoot || nranks == 1;
+}
+
+// Cholesky solves are self-adjoint, including when used through MultTranspose.
+#ifdef MFEM_USE_CUDSS
+class CholeskySolver : public CuDSSSolver
+{
+public:
+    using CuDSSSolver::CuDSSSolver;
+    void MultTranspose(const Vector &x, Vector &y) const override { Mult(x, y); }
+};
+
+unique_ptr<Solver> MakeCuDSS(const Operator &matrix, MPI_Comm comm = MPI_COMM_NULL)
+{
+    auto solver = comm == MPI_COMM_NULL ? make_unique<CholeskySolver>()
+                                        : make_unique<CholeskySolver>(comm);
+    solver->SetMatrixSymType(CuDSSSolver::SYMMETRIC_POSITIVE_DEFINITE);
+    solver->SetOperator(matrix);
+    return solver;
+}
+#endif
+
+#ifdef MFEM_USE_MUMPS
+unique_ptr<Solver> MakeMUMPS(const HypreParMatrix &matrix)
+{
+    auto solver = make_unique<MUMPSSolver>(matrix.GetComm());
+    solver->SetMatrixSymType(MUMPSSolver::SYMMETRIC_POSITIVE_DEFINITE);
+    solver->SetOperator(matrix);
+    return solver;
+}
+#endif
+
+unique_ptr<Solver> MakeSerialDirect(SparseMatrix &matrix)
+{
+#ifdef MFEM_USE_CUDSS
+    if (Device::Allows(Backend::CUDA_MASK)) { return MakeCuDSS(matrix); }
+#endif
+#ifdef MFEM_USE_SUITESPARSE
+    return make_unique<UMFPackSolver>(matrix);
+#elif defined(MFEM_USE_MUMPS)
+    // MUMPS copies the matrix during factorization.
+    HYPRE_BigInt rows[] = {0, matrix.Height()};
+    HypreParMatrix local(MPI_COMM_SELF, rows[1], rows, &matrix);
+    return MakeMUMPS(local);
+#else
+    MFEM_ABORT("No serial CPU direct solver configured in MFEM.");
+    return nullptr;
+#endif
+}
+
 // Keep the multigrid vectors in the original partition. Omitting zero-length
 // partitions preserves every global column number and every local row index.
 class CoarseSolver : public Solver
 {
     const int vdim;
+    const GraphCoarseSolver method;
     MPI_Comm active = MPI_COMM_NULL;
     unique_ptr<HypreParMatrix> active_matrix;
-    unique_ptr<HypreBoomerAMG> amg;
+    unique_ptr<Solver> solver;
 
     void Clear()
     {
-        amg.reset();
+        solver.reset();
         active_matrix.reset();
         if (active != MPI_COMM_NULL) { MPI_Comm_free(&active); }
     }
 
 public:
-    CoarseSolver(HypreParMatrix &A, int vdim_) : vdim(vdim_)
+    CoarseSolver(HypreParMatrix &A, int vdim_, GraphCoarseSolver method_)
+        : vdim(vdim_), method(method_)
     {
         SetOperator(A);
     }
@@ -71,34 +131,91 @@ public:
         }
 
         auto &matrix = active_matrix ? *active_matrix : A;
-        amg = make_unique<HypreBoomerAMG>(matrix);
+        if (method == GraphCoarseSolver::Direct)
+        {
+#ifdef MFEM_USE_CUDSS
+            if (Device::Allows(Backend::CUDA_MASK))
+            {
+                solver = MakeCuDSS(matrix, matrix.GetComm());
+                return;
+            }
+#endif
+#ifdef MFEM_USE_MUMPS
+            solver = MakeMUMPS(matrix);
+#else
+            MFEM_ABORT("No distributed CPU direct solver configured in MFEM.");
+#endif
+            return;
+        }
+        auto amg = make_unique<HypreBoomerAMG>(matrix);
         if (vdim > 1) { amg->SetSystemsOptions(vdim, /*order_bynodes=*/false); }
         amg->SetPrintLevel(0);
+        solver = std::move(amg);
     }
 
     void Mult(const Vector &x, Vector &y) const override
     {
-        if (amg)
+        if (solver)
         {
-            amg->iterative_mode = iterative_mode;
-            amg->Mult(x, y);
+            solver->iterative_mode = iterative_mode;
+            solver->Mult(x, y);
         }
     }
 
     void MultTranspose(const Vector &x, Vector &y) const override
     {
-        if (amg)
+        if (solver)
         {
-            amg->iterative_mode = iterative_mode;
-            amg->MultTranspose(x, y);
+            solver->iterative_mode = iterative_mode;
+            solver->MultTranspose(x, y);
         }
     }
 };
 }
 
-unique_ptr<Solver> VoxelGraphHierarchy::CreateCoarseSolver()
+const char *CoarseSolverUnavailable(GraphCoarseSolver method, MPI_Comm comm)
 {
-    return make_unique<CoarseSolver>(GetCoarseMatrix(0), reference_fes.GetVDim());
+    if (method == GraphCoarseSolver::AMG) { return nullptr; }
+    if (Device::Allows(Backend::HIP_MASK)) { return "GPU direct solves require CUDA and cuDSS."; }
+    if (Device::Allows(Backend::CUDA_MASK))
+    {
+#ifndef MFEM_USE_CUDSS
+        return "CUDA direct solves require MFEM_USE_CUDSS=YES.";
+#else
+        if (SolveOnRoot(method, comm)) { return nullptr; }
+        const char *library = GetEnv("CUDSS_COMM_LIB");
+#ifdef MFEM_CUDSS_COMM_LIB
+        if (!library) { library = MFEM_CUDSS_COMM_LIB; }
+#endif
+        // Resolve paths and sonames on every rank before entering cuDSS collectives.
+        void *handle = library && *library ? dlopen(library, RTLD_NOW | RTLD_LOCAL) : nullptr;
+        int available = handle != nullptr;
+        if (handle) { dlclose(handle); }
+        MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, comm);
+        return available ? nullptr :
+               "Distributed cuDSS requires its MPI communication library. Check CUDSS_COMM_LIB.";
+#endif
+    }
+#ifdef MFEM_USE_MUMPS
+    return nullptr;
+#else
+    if (!SolveOnRoot(method, comm)) { return "Distributed CPU direct solves require MFEM_USE_MUMPS=YES."; }
+#ifdef MFEM_USE_SUITESPARSE
+    return nullptr;
+#else
+    return "Serial CPU direct solves require MFEM_USE_SUITESPARSE=YES or MFEM_USE_MUMPS=YES.";
+#endif
+#endif
+}
+
+unique_ptr<Solver> VoxelGraphHierarchy::CreateCoarseSolver(GraphCoarseSolver method)
+{
+    auto &matrix = GetCoarseMatrix(0);
+    if (method != GraphCoarseSolver::AMG && SolveOnRoot(method, matrix.GetComm()))
+    {
+        return make_unique<RootRankSolver>(matrix, MakeSerialDirect);
+    }
+    return make_unique<CoarseSolver>(matrix, reference_fes.GetVDim(), method);
 }
 
 // Propagate essential true dofs through nonzero interpolation weights before
@@ -160,7 +277,7 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
                     int nlevels,
                     const VoxelReference &reference_fes_,
                     const DenseMatrix &element_matrix, Operator &fine_A_,
-                    Coarsening coarsening, CoarseOperator operator_method)
+                    Coarsening coarsening, CoarseOperator operator_method, HYPRE_BigInt coarse_target)
                     : fine_A(fine_A_),
                       reference_fes(reference_fes_)
 {
@@ -257,7 +374,8 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
             blocks(0) = full_voxel_matrix;
         }
 
-        if (i == 0)
+        const bool coarsest = i == 0 || (coarse_target > 0 && coarse_graph->GlobalTrueSize() <= coarse_target);
+        if (coarsest)
         {
             auto matrix = AssembleBlockMatrix(*coarse_graph, blocks, ids.Size() ? &ids : nullptr);
             if (constrained) { matrix->EliminateBC(ess_true_dofs[i], Operator::DIAG_ONE); }
@@ -279,6 +397,19 @@ VoxelGraphHierarchy::VoxelGraphHierarchy(unique_ptr<VoxelGraph> fine_graph,
         times[3*i] = graph_end - start;
         times[3*i + 1] = transfer_end - graph_end;
         times[3*i + 2] = MPI_Wtime() - transfer_end;
+        if (coarsest && i > 0)
+        {
+            // The graph size is known only after splitting disconnected parents.
+            // Reindex the completed levels so the assembled coarse matrix has index zero.
+            // MFEM constrained operators borrow the storage of their index lists.
+            for (int j = i; j < nlevels; ++j) { ess_true_dofs[j-i].Swap(ess_true_dofs[j]); }
+            ess_true_dofs.resize(nlevels-i);
+            prolongations.erase(prolongations.begin(), prolongations.begin() + i);
+            coarse_operators.erase(coarse_operators.begin(), coarse_operators.begin() + i);
+            times.erase(times.begin(), times.begin() + 3*i);
+            nlevels -= i;
+            break;
+        }
     }
     if (!times.empty())
     {

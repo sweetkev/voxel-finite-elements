@@ -29,6 +29,7 @@ GRAPH_SRCS := \
 	graphs/voxel_coarsening.cpp \
 	graphs/components.cpp \
 	graphs/voxel_graph_hierarchy.cpp \
+	graphs/root_rank_solver.cpp \
 	graphs/cell_ownership.cpp
 
 MESH_OBJS := $(MESH_SRCS:%.cpp=$(BUILD_DIR)/%.o)
@@ -44,13 +45,13 @@ all: $(PROGRAMS)
 
 naive_solver: $(BUILD_DIR)/naive_solver.o $(MESH_OBJS) $(MFEM_LIB_FILE)
 
-graph_solver: $(BUILD_DIR)/graph_solver.o $(MESH_OBJS) $(GRAPH_OBJS) $(VOXEL_OBJS) $(MFEM_LIB_FILE)
+graph_solver: $(BUILD_DIR)/graph_solver.o $(BUILD_DIR)/graphs/graph_polynomial_cycle.o $(MESH_OBJS) $(GRAPH_OBJS) $(VOXEL_OBJS) $(MFEM_LIB_FILE)
 
 convert_voxel_parts: $(BUILD_DIR)/utilities/convert_voxel_parts.o $(BUILD_DIR)/voxel/partition.o $(MFEM_LIB_FILE)
 
 partition_voxels: $(BUILD_DIR)/utilities/partition_voxels.o $(BUILD_DIR)/voxel/partition.o $(MFEM_LIB_FILE)
 
-$(BUILD_DIR)/voxel_space_test: $(BUILD_DIR)/tests/voxel_space.o $(BUILD_DIR)/tests/graph_coarsening.o $(VOXEL_OBJS) $(GRAPH_OBJS) $(MFEM_LIB_FILE)
+$(BUILD_DIR)/voxel_space_test: $(BUILD_DIR)/graphs/graph_polynomial_cycle.o $(BUILD_DIR)/tests/test_voxel_space.o $(BUILD_DIR)/tests/test_graph_coarsening.o $(VOXEL_OBJS) $(GRAPH_OBJS) $(MFEM_LIB_FILE)
 
 $(PROGRAMS) $(BUILD_DIR)/voxel_space_test:
 	$(MFEM_CXX) $(MFEM_LINK_FLAGS) $(filter %.o,$^) -o $@ $(MFEM_LIBS)

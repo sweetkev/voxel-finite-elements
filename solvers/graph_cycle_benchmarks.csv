@@ -1,0 +1,25 @@
+mesh,boundary,load,cycle,coarse_solver,levels,coarse_dofs,true_tolerance,iterations,true_residual,mg_setup_s,cg_solve_s,input_through_solve_s,max_gpu_MiB_sampled,max_rank_RSS_KiB
+Bone37M,full displacement,constant,v,amg,10,456,1e-07,22,4.91304e-08,3.2357,3.64383,7.9592,9983,2264832
+Bone37M,full displacement,constant,v,amg,10,456,1e-08,24,8.77758e-09,3.52039,4.01095,8.7034,9983,2261452
+Bone37M,mixed,constant,amli2,amg,6,23016,1e-08,86,8.53817e-09,3.2285,20.6128,26.8123,9305,2141328
+Bone37M,mixed,constant,amli3,amg,6,23016,1e-08,63,8.19597e-09,3.23458,22.2188,28.3376,9041,2127076
+Bone37M,mixed,constant,amli3,direct-root,4,516567,1e-08,63,7.96939e-09,6.90758,27.1406,36.97,11903,2478820
+Bone37M,mixed,constant,amli3,direct-root,6,23016,1e-08,63,8.01994e-09,3.36388,22.6612,28.9377,9301,2138136
+Bone37M,mixed,constant,v,amg,10,456,1e-08,441,9.95436e-09,3.22531,60.6699,66.8249,9459,2227204
+Bone37M,mixed,sinusoidal,amli3,amg,6,23016,1e-08,60,7.07032e-09,3.19837,21.1547,28.0473,9041,2416476
+Bone37M,mixed,sinusoidal,v,amg,10,456,1e-08,446,9.5144e-09,3.69323,61.3849,68.7094,9459,2483388
+Bone37M,traction,constant,amli3,amg,6,23016,1e-07,44,9.89399e-08,3.18413,15.2691,19.2903,8985,2133380
+Bone37M,traction,constant,amli3,amg,6,23016,1e-08,52,8.88346e-09,3.57666,18.1097,22.7525,8985,2129184
+Bone37M,traction,constant,amli3,direct-root,6,23016,1e-07,23,8.01088e-08,3.37111,8.2587,12.4394,9245,2137024
+Bone37M,traction,constant,amli3,direct-root,6,23016,1e-08,33,9.39511e-09,3.44526,11.6845,15.9596,8981,2137348
+Bone37M,traction,constant,v,amg,10,456,1e-07,308,9.49193e-08,3.67335,42.3002,46.9659,9403,2220740
+Bone37M,traction,sinusoidal,amli3,direct-root,6,23016,1e-07,52,7.54135e-08,3.30951,18.1721,23.0483,9245,2417500
+Bone37M,traction,sinusoidal,v,amg,10,456,1e-07,419,9.21437e-08,3.25083,57.5019,62.3262,9403,2461748
+L31 central slab,full displacement,constant,v,amg,9,459,1e-08,27,8.61418e-09,1.83291,3.32284,5.9033,5607,1584420
+L31 central slab,mixed,constant,amli2,amg,6,10554,1e-08,854,8.52103e-09,1.86974,158.029,160.6327,5485,1552244
+L31 central slab,mixed,constant,amli2,direct-root,6,10554,1e-08,280,9.33079e-09,1.97153,51.4954,54.2416,5541,1550192
+L31 central slab,mixed,constant,amli3,amg,6,10554,1e-08,653,6.73404e-09,1.89077,174.371,177.0016,5337,1540044
+L31 central slab,mixed,constant,amli3,direct-root,4,244158,1e-08,202,7.80139e-09,3.42451,54.5829,58.7381,7225,1746372
+L31 central slab,mixed,constant,amli3,direct-root,5,46827,1e-08,203,6.00071e-09,2.09819,50.2204,53.0536,5733,1551708
+L31 central slab,mixed,constant,amli3,direct-root,6,10554,1e-08,209,8.74018e-09,2.18962,54.6665,57.627,5393,1555812
+L31 central slab,mixed,constant,v,amg,9,459,1e-08,1784,9.88977e-09,1.89328,199.157,201.7735,5581,1598508

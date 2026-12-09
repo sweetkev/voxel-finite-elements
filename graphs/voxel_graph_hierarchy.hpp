@@ -8,6 +8,11 @@
 using namespace mfem;
 using namespace std;
 
+enum class GraphCoarseSolver { AMG, Direct, DirectRoot };
+
+// Returns nullptr if the requested solver is available on the current device.
+const char *CoarseSolverUnavailable(GraphCoarseSolver method, MPI_Comm comm);
+
 enum class CoarseOperator { Galerkin, Rediscretized };
 
 class VoxelGraphHierarchy
@@ -19,7 +24,10 @@ public:
                         const VoxelReference &reference_fes,
                         const DenseMatrix &element_matrix, Operator &fine_A,
                         Coarsening coarsening = Coarsening::Graph,
-                        CoarseOperator operator_method = CoarseOperator::Galerkin);
+                        CoarseOperator operator_method = CoarseOperator::Galerkin,
+                        HYPRE_BigInt coarse_target = 0);
+
+    int Levels() const { return coarse_operators.size() + 1; }
 
     // Parallel operator on the given level (0 is coarsest). On the finest
     // level this is fine_A.
@@ -38,8 +46,8 @@ public:
         return *matrix;
     }
 
-    // BoomerAMG on the coarsest level.
-    unique_ptr<Solver> CreateCoarseSolver();
+    // Solver on the assembled coarsest grid.
+    unique_ptr<Solver> CreateCoarseSolver(GraphCoarseSolver method = GraphCoarseSolver::AMG);
 
     // Parallel prolongation from level to level + 1 (true dofs to true dofs),
     // with the essential true dofs of both levels eliminated.

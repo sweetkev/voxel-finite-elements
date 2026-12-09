@@ -1,4 +1,6 @@
 #include "voxel_graph_hierarchy.hpp"
+#include "graph_polynomial_cycle.hpp"
+#include "root_rank_solver.hpp"
 #include "voxel_operator.hpp"
 #include "galerkin_setup.hpp"
 #include "element_block_operator.hpp"
@@ -10,6 +12,66 @@ using namespace std;
 
 namespace
 {
+// Rank zero can own no coarse rows and still host the serial solver.
+void CheckRootRankSolver()
+{
+    const int rank = Mpi::WorldRank(), nranks = Mpi::WorldSize();
+    Array<HYPRE_BigInt> offsets(nranks+1);
+    offsets[0] = 0;
+    for (int r = 0; r < nranks; ++r)
+    {
+        offsets[r+1] = offsets[r] + (r == 0 && nranks > 1 ? 0 : 2);
+    }
+    const int n = offsets.Last(), local = offsets[rank+1]-offsets[rank];
+    auto part = offsets.GetData() + (HYPRE_AssumedPartitionCheck() ? rank : 0);
+    Array<int> rows(local+1);
+    Array<HYPRE_BigInt> columns;
+    Vector values;
+    rows[0] = 0;
+    for (int i = 0; i < local; ++i)
+    {
+        int g = offsets[rank]+i;
+        if (g > 0) { columns.Append(g-1); }
+        columns.Append(g);
+        if (g+1 < n) { columns.Append(g+1); }
+        rows[i+1] = columns.Size();
+    }
+    values.SetSize(columns.Size());
+    for (int i = 0; i < local; ++i)
+    {
+        for (int j = rows[i]; j < rows[i+1]; ++j)
+        {
+            values[j] = columns[j] == offsets[rank]+i ? 3.0 : -1.0;
+        }
+    }
+    HypreParMatrix a(MPI_COMM_WORLD, local, n, n, rows, columns, values.GetData(), part, part);
+    RootRankSolver root(a, [](SparseMatrix &matrix)
+    {
+        auto cg = make_unique<CGSolver>();
+        cg->SetOperator(matrix);
+        cg->SetRelTol(1e-13);
+        cg->SetMaxIter(matrix.Height()+2);
+        cg->SetPrintLevel(-1);
+        return cg;
+    });
+    Vector x(local), rhs(local), result(local);
+    for (int i = 0; i < local; ++i) { x[i] = offsets[rank]+i+1; }
+    for (int step = 0; step < 2; ++step)
+    {
+        if (step) { a *= 2.0; root.SetOperator(a); }
+        // Apply the tridiagonal stencil analytically to x[g] = g+1.
+        for (int i = 0; i < local; ++i)
+        {
+            const int g = offsets[rank]+i;
+            rhs[i] = (step+1)*(3*(g+1) - g - (g+1 < n ? g+2 : 0));
+        }
+        root.Mult(rhs, result);
+        result -= x;
+        MFEM_VERIFY(InnerProduct(MPI_COMM_WORLD,result,result) <=
+                    1e-20*InnerProduct(MPI_COMM_WORLD,x,x), "Root-rank solve mismatch");
+    }
+}
+
 Mesh Fixture(int dim)
 {
     // A cavity and an additional cell joined at just one vertex. Translate
@@ -174,8 +236,60 @@ void CheckInterpolation(int dim, int order)
     }
 }
 
+// CG needs a fixed, symmetric positive action even when the coarse solve is
+// approximate. Exercise recursive scratch reuse on independent right-hand sides.
+void CheckPolynomialCycle(VoxelGraphHierarchy &hierarchy, MPI_Comm comm)
+{
+    const int levels = hierarchy.Levels();
+    Array<Operator*> operators(levels), transfers(levels-1);
+    Array<Solver*> smoothers(levels);
+    vector<unique_ptr<Solver>> relaxation(levels);
+    for (int l = 0; l < levels; ++l)
+    {
+        operators[l] = &hierarchy.GetParOperator(l);
+        Vector d(operators[l]->Height());
+        operators[l]->AssembleDiagonal(d);
+        relaxation[l] = make_unique<OperatorJacobiSmoother>(d,
+                            hierarchy.GetEssentialTrueDofs(l), 0.05);
+        smoothers[l] = relaxation[l].get();
+        if (l > 0) { transfers[l-1] = &hierarchy.GetTransferOperator(l-1); }
+    }
+    const int n = operators.Last()->Height();
+    Vector x(n), y(n), bx(n), by(n), rhs(n), result(n);
+    x.Randomize(11 + Mpi::WorldRank());
+    y.Randomize(29 + Mpi::WorldRank());
+    for (auto mode : {GraphCycle::V, GraphCycle::AMLI2, GraphCycle::AMLI3})
+    {
+        GraphPolynomialCycle cycle(operators, transfers, smoothers, mode);
+        cycle.Mult(x, bx);
+        if (mode == GraphCycle::V)
+        {
+            Array<bool> own_levels(levels), own_transfers(levels-1);
+            own_levels = false;
+            own_transfers = false;
+            Multigrid reference(operators, smoothers, transfers, own_levels, own_levels, own_transfers);
+            reference.Mult(x, result);
+            result -= bx;
+            MFEM_VERIFY(InnerProduct(comm,result,result) <= 1e-24*InnerProduct(comm,bx,bx),
+                        "Graph V-cycle differs from MFEM's V-cycle");
+        }
+        cycle.Mult(y, by);
+        const real_t scale = sqrt(InnerProduct(comm,x,bx) * InnerProduct(comm,y,by));
+        MFEM_VERIFY(InnerProduct(comm,x,bx) > 0 && InnerProduct(comm,y,by) > 0,
+                    "Nonpositive graph cycle");
+        MFEM_VERIFY(abs(InnerProduct(comm,x,by)-InnerProduct(comm,bx,y)) < 1e-10*scale,
+                    "Asymmetric graph cycle");
+        add(x, -1.5, y, rhs);
+        cycle.Mult(rhs, result);
+        result -= bx;
+        result.Add(1.5, by);
+        MFEM_VERIFY(InnerProduct(comm,result,result) < 1e-20*InnerProduct(comm,bx,bx),
+                    "Nonlinear graph cycle");
+    }
+}
+
 void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
-                   ParFiniteElementSpace &fes, HypreParMatrix &fine)
+                   ParFiniteElementSpace &fes, HypreParMatrix &fine, bool test_direct)
 {
     const int levels = 4;
     const auto &cells = space.Partition().cells;
@@ -235,6 +349,26 @@ void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
         }
     }
 
+    CheckPolynomialCycle(hierarchy, space.Comm());
+    if (test_direct)
+    {
+        auto &coarse_matrix = hierarchy.GetCoarseMatrix(0);
+        for (auto method : {GraphCoarseSolver::Direct, GraphCoarseSolver::DirectRoot})
+        {
+            auto factor = hierarchy.CreateCoarseSolver(method);
+            Vector x(coarse_matrix.Height()), rhs(x.Size()), solution(x.Size()), residual(x.Size());
+            for (int seed : {7,19})
+            {
+                x.Randomize(seed + Mpi::WorldRank());
+                coarse_matrix.Mult(x, rhs);
+                if (seed == 7) { factor->Mult(rhs, solution); }
+                else { factor->MultTranspose(rhs, solution); }
+                coarse_matrix.Mult(solution, residual);
+                check("Direct coarse solve", residual, rhs);
+            }
+        }
+    }
+
     // Constrain only rank zero so ranks with empty lists still participate in
     // exchanging coarse column constraints for both assembled transfers.
     if (Mpi::Root())
@@ -243,6 +377,11 @@ void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
     }
     VoxelGraphHierarchy constrained(make_unique<VoxelGraph>(fes, cells, ref), essential,
                                     levels, ref, element, fine);
+    // Force an early handoff and verify the constraint storage after reindexing.
+    VoxelGraphHierarchy truncated(make_unique<VoxelGraph>(fes, cells, ref), essential,
+        levels, ref, element, fine, Coarsening::Graph, CoarseOperator::Galerkin,
+        hierarchy.GetGlobalCoarseSize(levels-2));
+    MFEM_VERIFY(truncated.Levels() == 2, "Automatic graph hierarchy cutoff");
     for (int level = levels-2; level >= 0; --level)
     {
         auto &P = hierarchy.GetParProlongation(level);
@@ -265,6 +404,11 @@ void CheckGalerkin(const VoxelSpace &space, const VoxelReference &ref,
         expected.Mult(x, want);
         actual.Mult(x, px);
         check("Constrained prolongation", px, want);
+        if (level == levels-2)
+        {
+            truncated.GetTransferOperator(0).Mult(x,px);
+            check("Truncated constrained prolongation", px, want);
+        }
         want.SetSize(P.Width());
         expected.MultTranspose(y, want);
         actual.MultTranspose(y, pt);
@@ -355,7 +499,7 @@ void CheckNativeOperator(ParFiniteElementSpace &fes)
     MFEM_VERIFY(actual.Normlinf() <= 1e-12*(1+expected.Normlinf()), "Native diagonal mismatch");
 }
 
-void Test(int dim, const string &prefix)
+void Test(int dim, const string &prefix, bool test_direct)
 {
     CheckInterpolation(dim,1);
     CheckInterpolation(dim,2);
@@ -422,7 +566,7 @@ void Test(int dim, const string &prefix)
 
         VoxelGraph native_graph(fes,part.cells,ref);
         VoxelSpace from_fes(fes);
-        CheckGalerkin(from_fes,ref,fes,*A);
+        CheckGalerkin(from_fes,ref,fes,*A,test_direct);
         CheckRediscretization(from_fes,ref,fes,*A);
         Check(from_fes,fes,ref,input,action,diagonal,load,native_graph);
         VoxelSpace binary(MPI_COMM_WORLD,VoxelPartition::Read(prefix,MPI_COMM_WORLD),vd);
@@ -437,13 +581,16 @@ int main(int argc,char **argv)
 {
     Mpi::Init();
     Hypre::Init();
-    MFEM_VERIFY(argc == 3,"Usage: voxel_space_test <temporary output prefix> <cpu|omp|cuda>");
+    const bool test_direct = argc == 4 && string(argv[3]) == "direct";
+    MFEM_VERIFY(argc == 3 || test_direct,
+                "Usage: voxel_space_test <temporary output prefix> <cpu|omp|cuda> [direct]");
     Device device(argv[2]);
 #if defined(HYPRE_USING_GPU_AWARE_MPI) && MFEM_HYPRE_VERSION >= 23100
     HYPRE_SetGpuAwareMPI(Device::GetGPUAwareMPI());
 #endif
-    Test(2,string(argv[1])+".2d");
-    Test(3,string(argv[1])+".3d");
+    CheckRootRankSolver();
+    Test(2,string(argv[1])+".2d",test_direct);
+    Test(3,string(argv[1])+".3d",test_direct);
     for (int dim : {2,3})
     {
         CheckGraphHierarchy(dim,false);

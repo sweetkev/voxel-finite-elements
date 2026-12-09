@@ -142,3 +142,42 @@ Jacobi-scaled operator, the first-kind interval is [0.3ρ, 1.2ρ] and the
 fourth-kind interval is [0, 1.2ρ]. Each run reports setup and solve timings
 and recomputes the final relative residual. For timing comparisons across Chebyshev kinds,
 `--true-rtol 1e-10` stops CG at a recomputed relative Euclidean residual.
+
+For traction or mixed elasticity, `--graph-cycle amli2` and `--graph-cycle amli3`
+apply fixed polynomial coarse corrections in the existing Galerkin graph
+hierarchy. They use the same fine operator, interpolation and Chebyshev smoothers
+as the default V-cycle. Both work with ordinary CG. The quadratic cycle uses
+two coarse Richardson steps with weight 1.7. The cubic variant uses weights
+(3, 1, 3) on alternating levels, starting at the finest. The last transfer
+always applies the coarse solver once. The automatic AMLI hierarchy stops at the
+first coarse grid with at most 25,000 global DOFs, or at the usual depth limit.
+The default V-cycle (`--graph-cycle v`) uses the full hierarchy. An explicit
+`-nl N` sets the depth for any cycle.
+
+`--coarse-solver amg` uses BoomerAMG (default). `--coarse-solver direct`
+factors the coarse matrix on the MPI ranks that own coarse rows.
+`--coarse-solver direct-root` gathers the matrix on rank zero and uses a
+serial direct solver there. Each solve gathers the right-hand side and
+scatters the solution through host MPI buffers.
+
+On CUDA, both options use cuDSS (`MFEM_USE_CUDSS=YES`). Distributed cuDSS
+also requires its MPI communication layer and a CUDA-aware MPI installation.
+On CPU, distributed solves use MUMPS (`MFEM_USE_MUMPS=YES`). Root-rank and
+one-rank solves use UMFPACK (`MFEM_USE_SUITESPARSE=YES`) if enabled, or
+MUMPS on a single rank. The voxel build inherits these settings from MFEM.
+
+```sh
+make -C solvers graph_solver
+srun -N1 -n4 --gpus=4 --gpu-bind=single:1 solvers/graph_solver \
+  -m /path/to/bone.q1 -d cuda -p e -ba 1 -gc amli3 -cs direct -tr 1e-8
+```
+
+The [four-GPU benchmark data](solvers/graph_cycle_benchmarks.csv) give the true
+residual, iteration count, setup and solve times, elapsed input-through-solve
+time, maximum rank RSS and maximum device memory sampled at 100 ms. Each row is
+a single run on four L40S GPUs. The historical Cholesky measurements used the
+rank-zero implementation, labelled `direct-root` in the data. The L31 slab retains voxel layers
+`1562 <= z < 1811`, partitions at z = 1626, 1685 and 1748, and clamps the
+lower cut faces (label 99) for the mixed run. The alternative Bone37M load uses
+cell-constant components proportional to sin(qᵢ + 2qᵢ₊₁) cos(qᵢ₊₂), with cyclic
+indices and each cell-center coordinate scaled to [0, 2π] across the mesh.
