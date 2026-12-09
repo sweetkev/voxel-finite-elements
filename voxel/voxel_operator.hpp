@@ -39,6 +39,7 @@ public:
     const mfem::Operator *GetRestriction() const override
     { return space ? space->Restriction() : fes->GetRestrictionOperator(); }
 
+    // The input and output vectors must have disjoint storage.
     void Mult(const mfem::Vector &x, mfem::Vector &y) const override;
     void MultTranspose(const mfem::Vector &x, mfem::Vector &y) const override
     { Mult(x, y); }

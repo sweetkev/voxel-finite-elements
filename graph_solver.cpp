@@ -94,11 +94,6 @@ int main(int argc, char *argv[])
 #endif
     if (Mpi::Root()) { device.Print(); }
     const bool graph_galerkin = method == Coarsening::Graph && operator_method == CoarseOperator::Galerkin;
-    if (coarse_method != CoarseSolverType::AMG && !graph_galerkin)
-    {
-        if (Mpi::Root()) { cerr << "Direct solves require graph coarsening and Galerkin operators.\n"; }
-        return 1;
-    }
     if (const char *error = CoarseSolverUnavailable(coarse_method, MPI_COMM_WORLD))
     {
         if (Mpi::Root()) { cerr << "--coarse-solver " << coarse_solver << ": " << error << '\n'; }

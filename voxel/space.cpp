@@ -245,7 +245,16 @@ void VoxelSpace::Build(const ParFiniteElementSpace *fes)
         for (int d = 0; d < 3; ++d)
         {
             bounds[d] = min(bounds[d],cell[d]);
-            bounds[d+3] = max(bounds[d+3],cell[d]+(d < dim));
+            bounds[d+3] = max(bounds[d+3],cell[d]);
+        }
+    }
+    if (ne)
+    {
+        MFEM_VERIFY(dim == 3 || (bounds[2] == 0 && bounds[5] == 0), "Invalid 2D voxel z coordinate");
+        for (int d = 0; d < dim; ++d)
+        {
+            MFEM_VERIFY(bounds[d] > INT_MIN+1 && bounds[d+3] < INT_MAX-1, "Invalid voxel coordinates");
+            ++bounds[d+3]; // Expand cell bounds to include upper vertices.
         }
     }
     if (!BuildLatticeNodes(part, fes ? fes->GetNDofs() : -1, bounds, corners,
@@ -272,11 +281,7 @@ void VoxelSpace::Build(const ParFiniteElementSpace *fes)
             }
         }
         multiplicity.SetSize(star.size());
-        for (int i = 0; i < Nodes(); ++i)
-        {
-            multiplicity[i] = __builtin_popcount(star[i]);
-            MFEM_VERIFY(multiplicity[i], "Unused Q1 vertex");
-        }
+        for (int i = 0; i < Nodes(); ++i) { multiplicity[i] = __builtin_popcount(star[i]); }
     }
 
     MFEM_VERIFY(star.size() <= size_t(INT_MAX/vdim), "Too many local vector DOFs");

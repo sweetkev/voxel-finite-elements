@@ -170,12 +170,6 @@ void VoxelOperator::Mult(const Vector &x, Vector &y) const
     const auto matrix = element_matrix.Read();
     if (space || nodal_restriction)
     {
-        if (&x == &y)
-        {
-            Vector input(x);
-            Mult(input, y);
-            return;
-        }
         const int vd = space ? space->Components() : fes->GetVDim();
         const int ne = space ? int(space->Partition().cells.size()) : fes->GetNE();
         const bool interleaved = space || fes->GetOrdering() == Ordering::byVDIM;

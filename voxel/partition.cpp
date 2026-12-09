@@ -132,12 +132,6 @@ VoxelPartition VoxelPartition::Read(const string &prefix, MPI_Comm comm)
     in.read(reinterpret_cast<char*>(part.cells.data()), ne*sizeof(CellIndex));
     in.read(reinterpret_cast<char*>(part.faces.data()), nf*sizeof(VoxelFace));
     MFEM_VERIFY(in, "Failed reading " << name);
-    for (const auto &c : part.cells)
-    {
-        MFEM_VERIFY((part.dim == 3 || c[2] == 0) &&
-                    all_of(c.ijk.begin(), c.ijk.end(), [](int x){ return x > INT_MIN+1 && x < INT_MAX-1; }),
-                    "Invalid voxel coordinates");
-    }
     for (const auto &f : part.faces)
     {
         MFEM_VERIFY(f.element >= 0 && uint64_t(f.element) < ne && f.side >= 0 &&

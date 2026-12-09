@@ -158,7 +158,9 @@ The default V-cycle (`--graph-cycle v`) uses the full hierarchy. An explicit
 factors the coarse matrix on the MPI ranks that own coarse rows.
 `--coarse-solver direct-root` gathers the matrix on rank zero and uses a
 serial direct solver there. Each solve gathers the right-hand side and
-scatters the solution through host MPI buffers.
+scatters the solution through host MPI buffers. With a V-cycle, both direct
+solvers work with graph or naive coarsening and Galerkin or rediscretized
+operators, provided the hierarchy has an assembled coarse level.
 
 On CUDA, both options use cuDSS (`MFEM_USE_CUDSS=YES`). Distributed cuDSS
 also requires its MPI communication layer and a CUDA-aware MPI installation.

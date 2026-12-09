@@ -1,8 +1,5 @@
 #include "coarse_solver.hpp"
 #include "root_rank_solver.hpp"
-#ifdef MFEM_USE_CUDSS
-#include <dlfcn.h>
-#endif
 
 using namespace mfem;
 using namespace std;
@@ -178,21 +175,10 @@ const char *CoarseSolverUnavailable(CoarseSolverType method, MPI_Comm comm)
     if (Device::Allows(Backend::HIP_MASK)) { return "GPU direct solves require CUDA and cuDSS."; }
     if (Device::Allows(Backend::CUDA_MASK))
     {
-#ifndef MFEM_USE_CUDSS
-        return "CUDA direct solves require MFEM_USE_CUDSS=YES.";
+#ifdef MFEM_USE_CUDSS
+        return nullptr;
 #else
-        if (SolveOnRoot(method, comm)) { return nullptr; }
-        const char *library = GetEnv("CUDSS_COMM_LIB");
-#ifdef MFEM_CUDSS_COMM_LIB
-        if (!library) { library = MFEM_CUDSS_COMM_LIB; }
-#endif
-        // Resolve paths and sonames on every rank before entering cuDSS collectives.
-        void *handle = library && *library ? dlopen(library, RTLD_NOW | RTLD_LOCAL) : nullptr;
-        int available = handle != nullptr;
-        if (handle) { dlclose(handle); }
-        MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, comm);
-        return available ? nullptr :
-               "Distributed cuDSS requires its MPI communication library. Check CUDSS_COMM_LIB.";
+        return "CUDA direct solves require MFEM_USE_CUDSS=YES.";
 #endif
     }
 #ifdef MFEM_USE_MUMPS
